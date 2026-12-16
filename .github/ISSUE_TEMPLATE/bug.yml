@@ -1,0 +1,44 @@
+name: Bug report
+description: Report a reproducible launcher, rendering or co-op issue
+title: "[Bug] "
+body:
+  - type: markdown
+    attributes:
+      value: Please remove personal paths and addresses. Never attach game files, saves or keys.
+  - type: input
+    id: version
+    attributes:
+      label: Commit or build
+      placeholder: "Output of git rev-parse --short HEAD"
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: Windows version, GPU and driver
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Where did this happen?
+      options:
+        - Launcher or build
+        - Solo
+        - Co-op on one PC
+        - Co-op across PCs
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Include the area, player count, host or guest role and whether you used Recompile again.
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: What happened and what did you expect?
+    validations:
+      required: true

@@ -1,0 +1,13 @@
+* text=auto eol=lf
+*.cmd text eol=crlf
+*.png binary
+*.jpg binary
+*.ttf binary
+*.spv binary
+*.svg text
+*.rs text
+*.h text
+*.c text
+*.py text
+*.md text
+*.toml text
