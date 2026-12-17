@@ -26,6 +26,8 @@ python scripts/playtest.py stop
 
 The Python client uses the standard library. The launcher creates sandboxes in `target/tmp/playtest/` and can copy local save data there. The control bridge listens on localhost only when enabled. Keep playtest output private. See `python scripts/playtest.py --help` for additional commands.
 
+See [the maintainer guide](docs/RELEASES.md) for portable builds and updater tests.
+
 ## Before opening a pull request
 
 - Keep changes focused. Explain player-visible effects and list the tests you ran.

@@ -2,6 +2,8 @@
 
 [Home](../README.md) · [Français](FR.md) · [Development](../CONTRIBUTING.md)
 
+For the prebuilt client, follow the [portable installation guide](RELEASES.md) and skip the Rust build.
+
 ## Two separate builds
 
 1. **Build the client** with `.\run-albw.cmd`. Rust compiles the application and the recompiler. Use `.\run-albw.cmd --build-only` to skip opening the window. This step requires no game.
@@ -34,7 +36,7 @@ Keep the launcher in its project directory. When `overrides/` is present the app
 
 Before updating, close every instance and back up your player folders and states outside the checkout. Prefer an in-game save for moving between builds. Save states can depend on the exact build.
 
-## Updating
+## Updating a source checkout
 
 From a Git checkout, close the game and run the following in PowerShell.
 

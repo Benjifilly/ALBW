@@ -157,6 +157,14 @@ impl Pack {
         self.materials.is_empty()
     }
 
+    /// During a paused render the GPU won't draw again by itself. Wait for
+    /// the first set of requested replacements before taking a final picture.
+    pub fn reading(&self) -> bool {
+        self.materials.values().any(|material| {
+            matches!(*material.state.lock().unwrap_or_else(|e| e.into_inner()), State::Reading { wanted: true })
+        })
+    }
+
     /// the picture replacing a texture of these bytes, format and size,
     /// with rows where the texture is laid out for the hash when the pack
     /// hashes them as Citra did. the hash pack.json does not ask for is

@@ -32,3 +32,5 @@ jobs:
         run: cargo test --locked --profile dev-fast -p zakuro
       - name: Verify the playtest client
         run: python scripts/playtest.py --help
+      - name: Test portable update and rollback
+        run: python scripts/test-installer.py

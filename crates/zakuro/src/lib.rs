@@ -29,12 +29,14 @@ mod packs_ui;
 mod playtest;
 mod microphone;
 mod present;
+mod preview;
 mod pro_controller;
 mod recompile;
 mod report;
 mod settings;
 mod theme;
 mod zig;
+mod update;
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
@@ -213,6 +215,8 @@ fn run_inner(linked: Option<Linked>, overlay_choice: OverlayChoice) {
         settings,
         linked,
         overlay,
+        updates: update::Updater::default(),
+        preview: preview::Preview::default(),
         pack_loading: None,
         pack_copy: None,
         redraw_again: 2,
@@ -295,11 +299,16 @@ fn run_inner(linked: Option<Linked>, overlay_choice: OverlayChoice) {
         audio::Audio::open(zakuro_core::AUDIO_SAMPLE_RATE).inspect_err(|error| log::warn!("no sound, {error}")).ok()
     };
     app.apply_volume();
+    if player == 1 && app.options.data.is_none() && playtest_port.is_none() {
+        app.updates.init(app.settings.auto_updates);
+    }
 
     let event_loop = EventLoop::new().expect("create an event loop");
     event_loop.set_control_flow(ControlFlow::Poll);
     if let Err(error) = event_loop.run_app(&mut app) {
         eprintln!("zakuro: {error}");
+    } else if app.settings.auto_updates {
+        app.updates.install_on_exit();
     }
 }
 
@@ -798,6 +807,8 @@ struct App {
     linked: Option<Linked>,
     overlay: Option<ActiveOverlay>,
     /// the running game's texture packs being read, and a pack being copied in.
+    updates: update::Updater,
+    preview: preview::Preview,
     pack_loading: Option<std::sync::mpsc::Receiver<Option<zakuro_gpu::pack::Pack>>>,
     pack_copy: Option<std::sync::mpsc::Receiver<packs::Copying>>,
     /// frames still to draw while the menus otherwise wait, the window having
@@ -1086,6 +1097,13 @@ impl ApplicationHandler for App {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         self.poll_playtest(event_loop);
+        if let Some(message) = self.updates.poll(self.settings.auto_updates) {
+            self.menus.toast = Some((message, Instant::now()));
+        }
+        if self.menus.update_status != self.updates.status {
+            self.menus.update_status.clone_from(&self.updates.status);
+            self.redraw_again = 2;
+        }
         if self.stop {
             event_loop.exit();
             return;
@@ -1106,7 +1124,7 @@ impl ApplicationHandler for App {
         let plugged = self.gamepads.touch_status().connected != self.menus.touch_status.connected;
         let again = self.redraw_again > 0;
         self.redraw_again = self.redraw_again.saturating_sub(1);
-        let due = again || toggled || plugged || self.gui.as_ref().is_some_and(Gui::repaint_due);
+        let due = self.preview.next_poll.is_some_and(|at| Instant::now() >= at) || again || toggled || plugged || self.gui.as_ref().is_some_and(Gui::repaint_due);
         if let (true, Some(window)) = (due, &self.window) {
             window.request_redraw();
         }
@@ -1231,6 +1249,8 @@ impl App {
     fn play(&mut self, path: &Path) -> Result<(), String> {
         // the old game and what it holds on the GPU go first, its sound too,
         // and the overlay's line about it
+        self.preview = preview::Preview::default();
+        self.pack_loading = None;
         self.game = None;
         self.overlay_corner = None;
         self.prev_hook_counters = None;
@@ -1367,6 +1387,8 @@ impl App {
     }
 
     fn back_to_library(&mut self) {
+        self.preview = preview::Preview::default();
+        self.pack_loading = None;
         self.game = None;
         self.coop.forget();
         self.prev_hook_counters = None;
@@ -1743,8 +1765,17 @@ impl App {
     /// saves the settings and puts to use what can change right away.
     fn apply_settings(&mut self) {
         self.settings.save();
+        if self.settings.auto_updates != self.active.auto_updates {
+            self.updates.set_enabled(self.settings.auto_updates);
+        }
         let packs_before = self.active.texture_packs;
+        let old_colour = self.active.link_colour;
+        let old_solo = self.active.solo_tunic;
         self.active = self.effective_settings(self.program_id());
+        let changed_colour = old_colour != self.active.link_colour;
+        if changed_colour || old_solo != self.active.solo_tunic {
+            self.preview.outfit(changed_colour);
+        }
         if self.game.is_some() && packs_before != self.active.texture_packs {
             self.apply_texture_packs();
         }
@@ -2405,7 +2436,11 @@ impl App {
                     self.pack_loading = None;
                     if let Some(game) = &mut self.game {
                         let pictures = pack.as_ref().map_or(0, zakuro_gpu::pack::Pack::len);
-                        let drawn = game.system.gpu.set_texture_pack(pack.map(std::sync::Arc::new));
+                        let pack = pack.map(std::sync::Arc::new);
+                        self.preview.loading = pack.as_ref().map(std::sync::Arc::downgrade);
+                        self.preview.next_poll = None;
+                        let drawn = game.system.gpu.set_texture_pack(pack);
+                        self.preview.textures();
                         let notice = match (pictures, drawn) {
                             (0, _) => "Texture packs off".to_owned(),
                             (_, true) => format!("Texture packs applied  ·  {} textures", packs::count(pictures)),
@@ -3082,6 +3117,7 @@ impl App {
         let Some(game) = &mut self.game else { return Err("no game running".to_owned()) };
         let bytes = std::fs::read(path).map_err(|error| format!("could not read {}: {error}", path.display()))?;
         game.system.load_state(&bytes).map_err(|error| format!("could not load state: {error}"))?;
+        self.preview = preview::Preview::default();
         log::info!("loaded the state from {}", path.display());
         self.menus.menu_open = false;
         self.overlay_corner = None;
@@ -3332,7 +3368,16 @@ impl App {
                 None => actions.extend(menus.settings(ui.ctx(), settings, false)),
             }
             actions.extend(menus.game_settings(ui.ctx(), settings));
-            menus.mods_modal(ui.ctx(), settings, &mut actions);
+            if let Some(id) = program_id.filter(|&id| menus.mods_open && settings.has_own(id)) {
+                let before = settings.for_game(Some(id));
+                let mut playing = before.clone();
+                menus.mods_modal(ui.ctx(), &mut playing, &mut actions);
+                if playing != before {
+                    settings.take_game_edit(id, &before, &playing);
+                }
+            } else {
+                menus.mods_modal(ui.ctx(), settings, &mut actions);
+            }
             menus.essentials_modal(ui.ctx(), |ui| {
                 let albw_memory = game.as_mut().and_then(|running| {
                     running
@@ -3378,10 +3423,15 @@ impl App {
 
     fn present(&mut self, event_loop: &ActiveEventLoop) {
         let overlay = self.interface(event_loop);
+        self.update_preview();
         let blank = |screen: Screen| ((std::sync::Arc::new(Vec::new()), screen.width(), screen.height()), None);
         // the right eye's picture only while the 3D shows
         let stereo = self.active.stereo != settings::Stereo3d::Off;
         let (top, bottom, right) = match &mut self.game {
+            Some(_) if self.preview.picture.is_some() => {
+                let picture = self.preview.picture.as_ref().unwrap();
+                ((picture.top.clone(), None), (picture.bottom.clone(), None), picture.right.clone().map(|pixels| (pixels, None)))
+            }
             Some(game) => (
                 shown(&mut game.system, Screen::Top),
                 shown(&mut game.system, Screen::Bottom),
@@ -3494,6 +3544,8 @@ impl App {
         map.insert("game_name".into(), json!(game_name));
         map.insert("program_id".into(), json!(pid.map(|id| format!("{id:016X}"))));
         map.insert("paused".into(), json!(self.paused));
+        map.insert("preview".into(), json!(self.preview.picture.is_some()));
+        map.insert("pack_loading".into(), json!(self.pack_loading.is_some()));
         map.insert("menu_open".into(), json!(self.menus.menu_open));
         map.insert("settings_open".into(), json!(self.menus.settings_open));
         map.insert("multiplayer_open".into(), json!(self.menus.multiplayer_open));
@@ -3859,8 +3911,15 @@ impl App {
                         let _ = reply.send(playtest::err_json(e));
                     }
                 },
+                Command::SetTextures { enabled } => {
+                    self.settings.texture_packs = enabled;
+                    self.active.texture_packs = enabled;
+                    self.apply_texture_packs();
+                    let _ = reply.send(json!({ "ok": true }));
+                }
                 Command::SetColour { colour, solo_tunic } => match playtest::parse_link_colour(&colour) {
                     Some(parsed) => {
+                        self.preview.outfit(parsed != self.settings.link_colour);
                         self.settings.link_colour = parsed;
                         self.active.link_colour = parsed;
                         if let Some(solo) = solo_tunic {
@@ -3977,7 +4036,12 @@ impl App {
                 }
                 Command::Screenshot { path, screen } => {
                     if let Some(game) = &mut self.game {
-                        match playtest::capture_screenshot_png(&mut game.system, screen.unwrap_or(ScreenshotTarget::Both), Path::new(&path)) {
+                        let target = screen.unwrap_or(ScreenshotTarget::Both);
+                        let capture = match self.preview.picture.as_ref() {
+                            Some(p) => playtest::save_screens(&p.top, &p.bottom, target, Path::new(&path)),
+                            None => playtest::capture_screenshot_png(&mut game.system, target, Path::new(&path)),
+                        };
+                        match capture {
                             Ok((w, h)) => {
                                 let _ = reply.send(json!({ "ok": true, "path": path, "width": w, "height": h }));
                             }

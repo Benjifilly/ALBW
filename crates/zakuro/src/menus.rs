@@ -158,7 +158,7 @@ impl SettingsTab {
     /// Words a search finds the page by.
     fn keywords(self) -> &'static str {
         match self {
-            SettingsTab::General => "general games folder library rom language code native interpreter recompiled vulkan opengl graphics api save azahar import data backdrop background title",
+            SettingsTab::General => "general update updates automatic github games folder library rom language code native interpreter recompiled vulkan opengl graphics api save azahar import data backdrop background title",
             SettingsTab::Video => "video resolution rasterizer gpu hardware texture packs hd fps frame rate 60 120 hz smooth vsync interpolation filter sharp pixels integer aspect 16:9 21:9 rotation 3d stereo depth",
             SettingsTab::Layout => "layout screens stacked side large top bottom custom preset cinema streamer window scale fullscreen position",
             SettingsTab::Input => "input controller gamepad dualsense ps5 touchpad buttons keyboard keys bindings background speed up fast forward turbo faster",
@@ -341,6 +341,7 @@ enum StudioDragTarget {
 }
 
 pub struct Menus {
+    pub update_status: String,
     /// The menu over a running game.
     pub menu_open: bool,
     /// The cheats window, and the cheat being written in it.
@@ -411,6 +412,7 @@ pub struct Menus {
 impl Default for Menus {
     fn default() -> Self {
         Self {
+            update_status: String::new(),
             menu_open: false,
             cheats_open: false,
             game_running: false,
@@ -1304,7 +1306,7 @@ impl Menus {
 
         let screen = ctx.content_rect();
         egui::Area::new(Id::new("pause_dimmer")).order(Order::Background).fixed_pos(Pos2::ZERO).interactable(false).show(&ctx, |ui| {
-            let opacity = if self.quick_tunics && self.settings_open { 46.0 } else { 118.0 };
+            let opacity = if (self.quick_tunics && self.settings_open) || (self.mods_open && self.packs.tab == 0) { 46.0 } else { 118.0 };
             ui.painter().rect_filled(screen, CornerRadius::ZERO, theme::tint(26, 11, 5, (opacity * (1.0 - travel)) as u8));
         });
 
@@ -1634,7 +1636,11 @@ impl Menus {
         let before = settings.clone();
         self.packs.refresh(ctx, settings);
         let tabs = [(0u8, "Texture packs"), (1u8, "Game files")];
-        let popup = theme::modal(ctx, "mods_modal", vec2(1000.0, 640.0), top, |ui| {
+        let side = self.menu_open && self.packs.tab == 0;
+        let width = ctx.content_rect().width();
+        let size = vec2(if side { 454.0_f32.min(width * 0.48).max(354.0) } else { 1000.0 }, 640.0);
+        let offset = if side { ((width - size.x) * 0.5 - 24.0).max(0.0) } else { 0.0 };
+        let popup = theme::modal_at(ctx, "mods_modal", size, top, offset, |ui| {
             let mut tab = self.packs.tab;
             let (status, color) = self.packs.status(settings);
             closed = theme::tab_bar(ui, &tabs, &mut tab, |ui| {
@@ -2423,6 +2429,13 @@ impl Menus {
         let portable = crate::settings::portable_user_dir().is_some();
         let row = theme::info_row(ui, "Data location", if portable { "Portable, next to ALBW" } else { "AppData" }, theme::TEXT_DIM);
         self.describe(&row, "Data location", "With a user folder next to the program, settings and saves stay in it, so the whole folder can be moved or copied.");
+
+        if !self.update_status.is_empty() {
+            theme::section(ui, "Updates");
+            let row = theme::toggle_row(ui, "Automatic updates", &mut settings.auto_updates);
+            self.describe(&row, "Automatic updates", "Check stable GitHub releases at startup. Install after closing all ALBW windows. Your saves, settings and mods stay in place.");
+            theme::info_row(ui, "GitHub", &self.update_status, theme::TEXT_DIM);
+        }
 
         theme::section(ui, "Title screen");
         let has_background = settings.background.is_some();

@@ -203,6 +203,9 @@ pub struct FsState {
     /// where the writable archives live on the host, this run's.
     #[serde(skip)]
     pub user_dir: PathBuf,
+    /// A disposable paused render may read an open file, never mutate host storage.
+    #[serde(skip)]
+    pub preview: bool,
     pub archives: HashMap<u64, OpenArchive>,
     pub next_archive: u64,
     /// the files, which a saved state keeps apart, see SavedFile.
@@ -221,6 +224,7 @@ impl Default for FsState {
     fn default() -> Self {
         FsState {
             user_dir: PathBuf::from("user"),
+            preview: false,
             archives: HashMap::new(),
             next_archive: 0,
             files: HashMap::new(),
@@ -262,6 +266,13 @@ pub fn handle(
     header: Header,
     target: &Target,
 ) -> bool {
+    if system.services.fs.preview {
+        let read = matches!(target, Target::Service { name, .. } if name == "FSFile") && header.command_id() == 0x0802;
+        if !read {
+            buffer.reply_error(&mut system.memory, header.command_id(), errors::FS_NOT_FORMATTED.0);
+            return true;
+        }
+    }
     // file and directory sessions carry the object id in the session's
     // subhandle.
     if let Target::Service { name, subhandle } = target {

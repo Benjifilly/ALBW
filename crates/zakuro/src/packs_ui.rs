@@ -162,6 +162,20 @@ impl PacksView {
     pub fn texture_page(&mut self, ui: &mut Ui, settings: &mut Settings, actions: &mut Vec<Action>) {
         let body = ui.available_rect_before_wrap();
         ui.allocate_rect(body, Sense::hover());
+        if self.in_game && body.width() < 600.0 {
+            let mut column = ui.new_child(UiBuilder::new().max_rect(body).layout(Layout::top_down(Align::Min)));
+            egui::ScrollArea::vertical().id_salt("packs preview").auto_shrink([false, false]).show(&mut column, |ui| {
+                egui::Frame::new().inner_margin(14).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 8.0;
+                    self.list(ui, settings, actions);
+                    if !self.found.is_empty() {
+                        ui.separator();
+                        self.detail(ui, actions);
+                    }
+                });
+            });
+            return;
+        }
         let split = body.left() + (body.width() * 0.57).floor();
         let left = Rect::from_min_max(body.min, pos2(split, body.bottom()));
         let right = Rect::from_min_max(pos2(split, body.top()), body.max);
@@ -189,9 +203,8 @@ impl PacksView {
             ui.label(RichText::new("Add a game to the library to give it texture packs.").color(theme::TEXT_DIM));
             return;
         };
-        if theme::toggle_row(ui, "Texture packs", &mut settings.texture_packs).response.changed() && self.in_game {
-            actions.push(Action::ApplyTexturePacks);
-        }
+        // The global switch is applied once by App::apply_settings.
+        theme::toggle_row(ui, "Texture packs", &mut settings.texture_packs);
         if settings.renderer != Renderer::Vulkan || !settings.hardware_rasterizer {
             theme::card_frame().stroke(Stroke::new(1.0, theme::tint(226, 116, 98, 90))).show(ui, |ui| {
                 ui.set_width(ui.available_width());

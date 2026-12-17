@@ -2437,6 +2437,19 @@ impl Coop {
         ready.unwrap_or_else(|| outfits.map(|o| o.skin().look()))
     }
 
+    /// Only write the local model override during speculative rendering.
+    /// No room traffic, counters, world events or peer simulation.
+    pub fn preview_look(&mut self, memory: &mut Memory, linear_base: u32, snap: &AlbwSnapshot, colour: Option<LinkColour>) {
+        if let Some(colour) = colour {
+            let previous = self.dyes_ready;
+            let looks = self.prepare_looks(memory, linear_base, snap, colour);
+            self.dyes_ready = previous;
+            publish(memory, looks[0]);
+        } else if read_u32(memory, COOP_BASE) == Some(COOP_MAGIC) {
+            let _ = write_u32(memory, COOP_LOCAL_COLOUR, u32::MAX);
+        }
+    }
+
     /// one frame of co-op: the player's Link sent, the others' taken in and
     /// handed to the hook, the dyes kept ready. without a room it puts
     /// everything away, unless `solo_tunic` keeps the chosen tunic active in solo.

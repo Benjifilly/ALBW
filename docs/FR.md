@@ -7,10 +7,16 @@ ALBW permet de jouer à **A Link Between Worlds** à deux ou trois sur PC. Chaqu
 ## Prérequis
 
 - Windows 64 bits, avec un pilote graphique à jour.
-- [Rust via rustup](https://rustup.rs/) et [Git](https://git-scm.com/download/win). Git est facultatif si tu récupères le ZIP.
+- Pour compiler le client toi-même, installe [Rust via rustup](https://rustup.rs/) et [Git](https://git-scm.com/download/win). La version portable est déjà compilée.
 - Ta propre copie déchiffrée du jeu **EUR**, identifiant `00040000000EC400`. Le jeu, les clés et les sauvegardes sont exclus du dépôt.
 
-## Installation
+## Installation rapide
+
+[Télécharge ALBW pour Windows x64](https://github.com/Benjifilly/ALBW/releases/latest/download/ALBW-Windows-x64.zip). Extrais tout le ZIP dans un dossier dédié, ouvre **ALBW.exe** et passe au [premier lancement](#premier-lancement). Garde le fichier `ALBW.portable` et le dossier `overrides/` à côté du programme.
+
+La version portable vérifie les versions stables de GitHub au démarrage. Si une version plus récente est disponible, elle est téléchargée puis vérifiée. Ferme toutes les fenêtres du jeu pour l’installer, puis relance ALBW. Tu peux couper cette fonction dans **Settings → General → Automatic updates**. En cas d’échec, consulte `albw-update.log` et le [guide de récupération](RELEASES.md).
+
+## Compiler le client depuis les sources
 
 Ouvre PowerShell après l’installation de Rust et de Git.
 
@@ -37,12 +43,12 @@ L’hôte ouvre **Multiplayer → Host a room → Open room**. Les invités choi
 
 Pour essayer seul, ouvre **ALBW.exe** deux fois. Crée un salon dans la première fenêtre et rejoins `127.0.0.1:24873` dans la seconde si tu as gardé le port par défaut.
 
-**F1** ouvre le menu. **Tunics** sépare la tenue de la teinture. **Original** rétablit sa couleur initiale. **Settings → Link** permet de régler les pseudos et les portraits hors écran.
+**F1** ouvre le menu. Le personnage et le décor se mettent à jour derrière le volet quand tu changes de tenue ou que tu actives ou désactives un pack. La partie reste en pause. **Tunics** sépare la tenue de la teinture. **Original** rétablit sa couleur initiale. **Settings → Link** permet de régler les pseudos et les portraits hors écran.
 
 ## Sauvegardes et mise à jour
 
 Ferme les fenêtres du jeu et copie les dossiers `user/`, `players/` et `states/` s’ils existent. La progression, les ennemis et certains changements de zone peuvent se désynchroniser.
 
-Avec Git, exécute `git pull --ff-only` puis `.\run-albw.cmd`. Avec un ZIP, extrais la nouvelle version dans un autre dossier. Si les fichiers de `overrides/` ont changé, utilise **Library → Recompile again**. Assure-toi que chaque joueur a effectué la même mise à jour.
+Si tu compiles depuis les sources, les mises à jour restent manuelles. Avec Git, exécute `git pull --ff-only` puis `.\run-albw.cmd`. Avec un ZIP, extrais la nouvelle version dans un autre dossier. Si les fichiers de `overrides/` ont changé, utilise **Library → Recompile again**. Assure-toi que chaque joueur a effectué la même mise à jour.
 
 Pour [signaler un problème](https://github.com/Benjifilly/ALBW/issues/new/choose), précise la version, la zone, le nombre de joueurs et les étapes pour reproduire le problème. Retire les chemins personnels et les adresses réseau des extraits de journal.

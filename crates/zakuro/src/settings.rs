@@ -989,6 +989,8 @@ pub struct Settings {
     pub link_colour: LinkColour,
     #[serde(default = "default_true")]
     pub solo_tunic: bool,
+    #[serde(default = "default_true")]
+    pub auto_updates: bool,
     #[serde(default)]
     pub auto_join_boss: bool,
     #[serde(default = "default_true")]
@@ -1055,6 +1057,7 @@ impl Default for Settings {
             nickname: String::new(),
             link_colour: LinkColour::Green,
             solo_tunic: true,
+            auto_updates: true,
             auto_join_boss: false,
             show_nametags: true,
             nametag_size: NametagSize::Medium,

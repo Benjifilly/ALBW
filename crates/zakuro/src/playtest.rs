@@ -133,6 +133,7 @@ pub enum Command {
     LoadStateFile {
         path: String,
     },
+    SetTextures { enabled: bool },
     SetColour {
         colour: String,
         #[serde(default)]
@@ -832,20 +833,17 @@ pub fn capture_screenshot_png(system: &mut System, target: ScreenshotTarget, pat
     let grab = |sys: &mut System, screen: Screen| {
         sys.upright_screen(screen, false).unwrap_or_else(|| sys.read_screen_scaled(screen))
     };
+    let empty = (std::sync::Arc::new(Vec::new()), 0, 0);
+    let top = if matches!(target, ScreenshotTarget::Bottom) { empty.clone() } else { grab(system, Screen::Top) };
+    let bottom = if matches!(target, ScreenshotTarget::Top) { empty } else { grab(system, Screen::Bottom) };
+    save_screens(&top, &bottom, target, path)
+}
+
+pub fn save_screens(top: &zakuro_core::Screen, bottom: &zakuro_core::Screen, target: ScreenshotTarget, path: &Path) -> Result<(u32, u32), String> {
     let (rgba, width, height) = match target {
-        ScreenshotTarget::Top => {
-            let (pixels, w, h) = grab(system, Screen::Top);
-            (pixels.as_ref().clone(), w, h)
-        }
-        ScreenshotTarget::Bottom => {
-            let (pixels, w, h) = grab(system, Screen::Bottom);
-            (pixels.as_ref().clone(), w, h)
-        }
-        ScreenshotTarget::Both => {
-            let (top_px, tw, th) = grab(system, Screen::Top);
-            let (bot_px, bw, bh) = grab(system, Screen::Bottom);
-            compose_both_screens((&top_px, tw, th), (&bot_px, bw, bh))?
-        }
+        ScreenshotTarget::Top => (top.0.as_ref().clone(), top.1, top.2),
+        ScreenshotTarget::Bottom => (bottom.0.as_ref().clone(), bottom.1, bottom.2),
+        ScreenshotTarget::Both => compose_both_screens((&top.0, top.1, top.2), (&bottom.0, bottom.1, bottom.2))?,
     };
     save_rgba_png(&rgba, width, height, path)?;
     Ok((width, height))

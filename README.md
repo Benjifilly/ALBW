@@ -9,7 +9,7 @@
 ![Platform](https://img.shields.io/badge/Windows-x64-2e5262)
 ![Players](https://img.shields.io/badge/co--op-2--3_players-47633b)
 
-[**Download source ZIP**](https://github.com/Benjifilly/ALBW/archive/refs/heads/main.zip) · [**Guide français**](docs/FR.md) · [**Troubleshooting**](docs/SETUP.md) · [**Contribute**](CONTRIBUTING.md)
+[**Download Windows x64**](https://github.com/Benjifilly/ALBW/releases/latest/download/ALBW-Windows-x64.zip) · [Source ZIP](https://github.com/Benjifilly/ALBW/archive/refs/heads/main.zip) · [**Guide français**](docs/FR.md) · [**Troubleshooting**](docs/SETUP.md) · [**Contribute**](CONTRIBUTING.md)
 
 <img src="docs/images/title.png" width="880" alt="ALBW title screen showing Play, Multiplayer and Tunics against Thomas Cole’s The Departure">
 
@@ -22,6 +22,10 @@ ALBW is an experimental Windows co-op client for the **European Nintendo 3DS edi
 
 ## Start on Windows
 
+[**Get the portable Windows release**](https://github.com/Benjifilly/ALBW/releases/latest/download/ALBW-Windows-x64.zip) and extract the entire ZIP into its own folder. Open **ALBW.exe**, then follow [First launch](#first-launch). The client checks for stable releases in the background and installs verified updates after you close all windows. See [updates and recovery](docs/RELEASES.md) for details and the opt-out.
+
+### Build from source
+
 Install [Git](https://git-scm.com/download/win) and [Rust with rustup](https://rustup.rs/). Use a 64-bit Windows PC with an up-to-date graphics driver. Open a new PowerShell window.
 
 ```powershell
@@ -32,6 +36,8 @@ rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal
 ```
 
 Using the ZIP instead? Extract the entire archive, open PowerShell in the folder containing `Cargo.toml` and run the last two commands. The first build downloads dependencies and may take several minutes. Afterwards, launch **ALBW.exe** directly.
+
+### First launch
 
 1. Choose **Play** and select the folder containing your decrypted game.
 2. Select **Recompile** under Play. If needed, install MinGW-w64 GCC or accept the offered Zig compiler download. Wait for **Native PC Port** to appear.
@@ -50,6 +56,8 @@ Keep the `overrides/` directory beside the executable. It contains the co-op hoo
 Use the same ALBW revision on all PCs. The default room port is `24873`. For a quick local check, open **ALBW.exe** twice and connect the second window to `127.0.0.1:24873`.
 
 ## Make your character easy to spot
+
+With **F1** open, changing an outfit or toggling a texture pack refreshes the paused scene behind the panel. You can compare colours and textures without resuming gameplay. HD pictures may take a moment to load.
 
 Choose one of three outfits and apply any of eight dyes. **Original** restores the selected outfit’s own colour. This changes appearance only. Your equipped armour still determines defence.
 
