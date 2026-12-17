@@ -39,6 +39,9 @@ gilrs = { version = "0.11.2", features = ["serde-serialize"] }
 hidapi = { version = "2.6.7", default-features = false }
 memchr = "2.8"
 
+[build-dependencies]
+sha2 = "0.10"
+
 [dev-dependencies]
 zakuro-fs = { workspace = true, features = ["testing"] }
 

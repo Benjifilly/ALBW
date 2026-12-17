@@ -128,7 +128,7 @@ impl Compiler {
     }
 }
 
-fn cache_disabled() -> bool {
+pub(crate) fn cache_disabled() -> bool {
     std::env::var_os("RECOMP3DS_NO_CACHE").is_some_and(|v| v == "1")
 }
 
@@ -380,7 +380,19 @@ pub fn compile_with_stats(
     progress: Progress,
     background: bool,
 ) -> Result<CompileStats, String> {
-    let (objs, mut stats) = objects_with_stats(compiler, dir, sources, progress, background)?;
+    compile_planned(compiler, dir, sources, library, progress, background, &|_, _| {})
+}
+
+pub(crate) fn compile_planned(
+    compiler: &Compiler,
+    dir: &Path,
+    sources: &[String],
+    library: &Path,
+    progress: Progress,
+    background: bool,
+    plan: &dyn Fn(usize, usize),
+) -> Result<CompileStats, String> {
+    let (objs, mut stats) = objects_planned(compiler, dir, sources, progress, background, plan)?;
     let link_cached = shared_cached(compiler, &objs, library)?;
     stats.link_cached = link_cached;
     Ok(stats)
@@ -408,12 +420,27 @@ pub fn objects_with_stats(
     progress: Progress,
     background: bool,
 ) -> Result<(Vec<PathBuf>, CompileStats), String> {
+    objects_planned(compiler, dir, sources, progress, background, &|_, _| {})
+}
+
+pub(crate) fn objects_planned(
+    compiler: &Compiler,
+    dir: &Path,
+    sources: &[String],
+    progress: Progress,
+    background: bool,
+    plan: &dyn Fn(usize, usize),
+) -> Result<(Vec<PathBuf>, CompileStats), String> {
     let gcc = compiler.is_gcc();
     let compiler_sig = compiler.version_signature();
     let use_cache = !cache_disabled();
     let header_cache: Mutex<HashMap<PathBuf, HeaderInfo>> = Mutex::new(HashMap::new());
 
-    let fingerprints: Vec<Option<String>> = sources
+    // GCC spends most of a cold ALBW build optimizing the generated C.
+    // Keep existing -O2 objects and the full optimization of hand-written hooks.
+    let fast = gcc && sources.iter().any(|name| name == "hand/albw_hooks.c")
+        && !std::env::var_os("ALBW_FULL_OPT").is_some_and(|v| v == "1");
+    let mut fingerprints: Vec<Option<String>> = sources
         .iter()
         .map(|source| source_fingerprint(dir, source, &compiler_sig, gcc, &header_cache))
         .collect();
@@ -426,26 +453,31 @@ pub fn objects_with_stats(
     for (index, source) in sources.iter().enumerate() {
         let obj = dir.join(source).with_extension("o");
         let hpath = obj_hash_path(&obj);
-        let hit = use_cache
-            && obj.is_file()
-            && fingerprints[index].as_deref().is_some_and(|expected| {
-                std::fs::read_to_string(&hpath).ok().is_some_and(|stored| stored.trim() == expected)
-            });
+        let stored = (use_cache && obj.is_file()).then(|| std::fs::read_to_string(&hpath).ok()).flatten();
+        let cached = stored.as_deref().map(str::trim);
+        let fingerprint = &mut fingerprints[index];
+        if fast && source.starts_with("code") && fingerprint.as_deref() != cached {
+            // Keep the original flags in the hash and distinguish the final
+            // optimization switch so older clients will rebuild these objects.
+            if let Some(key) = fingerprint {
+                key.insert_str(0, "O1:");
+            }
+        }
+        let hit = cached.is_some() && cached == fingerprint.as_deref();
         if hit {
             cached_count += 1;
-            if !progress(done.fetch_add(1, Ordering::Relaxed) + 1, sources.len()) {
-                stopped.store(true, Ordering::Relaxed);
-                break;
-            }
         } else {
             to_compile.push(index);
         }
     }
 
-    if stopped.load(Ordering::Relaxed) {
-        return Err("stopped".to_owned());
+    plan(cached_count, sources.len());
+    for count in 1..=cached_count {
+        if !progress(count, sources.len()) {
+            return Err("stopped".to_owned());
+        }
     }
-
+    done.store(cached_count, Ordering::Relaxed);
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
     let jobs = if background { cores.saturating_sub(1).max(1) } else { cores };
     let budget = spare_memory().map(|spare| spare.saturating_sub(RESERVE));
@@ -489,6 +521,7 @@ pub fn objects_with_stats(
                     }
                     let status = command
                         .args(FLAGS)
+                        .args(if fast && source.starts_with("code") { &["-O1"][..] } else { &[] })
                         .args(if gcc { GCC_FLAGS } else { &[] })
                         .args(if cfg!(windows) { &[][..] } else { UNIX_FLAGS })
                         .arg("-I")
@@ -709,6 +742,27 @@ mod tests {
         assert_eq!((s4.compiled, s4.cached, s4.link_cached), (2, 1, false));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn albw_upgrades_keep_optimized_objects_and_rebuild_only_changed_sources() {
+        let Some(compiler) = Compiler::find().filter(Compiler::is_gcc) else { return };
+        let dir = std::env::temp_dir().join(format!("albw-profile-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("hand")).unwrap();
+        std::fs::write(dir.join("code000.c"), "int f(void) { return 1; }\n").unwrap();
+        std::fs::write(dir.join("hand/albw_hooks.c"), "int hook(void) { return 1; }\n").unwrap();
+        let sources = ["code000.c".to_owned(), "hand/albw_hooks.c".to_owned()];
+        let run = |sources: &[String]| objects_with_stats(&compiler, &dir, sources, &|_, _| true, false).unwrap().1;
+        // A pre-upgrade -O2 object and a fresh hook.
+        run(&sources[..1]);
+        let old = run(&sources);
+        assert_eq!((old.cached, old.compiled), (1, 1));
+        std::fs::write(dir.join("code000.c"), "int f(void) { return 2; }\n").unwrap();
+        assert_eq!(run(&sources).compiled, 1);
+        assert_eq!(run(&sources).cached, 2);
+        std::fs::write(dir.join("hand/albw_hooks.c"), "int hook(void) { return 3; }\n").unwrap();
+        assert_eq!(run(&sources).compiled, 1);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

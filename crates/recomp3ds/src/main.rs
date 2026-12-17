@@ -146,6 +146,7 @@ fn print_event(event: Event) {
         Event::Generated { files, bytes, overrides } => {
             println!("wrote {files} files, {} MiB of C, {overrides} overrides", bytes >> 20)
         }
+        Event::Planned { cached, total } => println!("reusing {cached} of {total} objects"),
         Event::Note(note) => println!("{note}"),
         Event::Compiled { done, total } => {
             if done == total || done * 20 / total != (done - 1) * 20 / total {

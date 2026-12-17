@@ -57,22 +57,41 @@ impl Stage {
             Stage::Done | Stage::Failed(_) => 1.0,
         }
     }
-
-    /// where an event of the build leaves it, none for one that changes
-    /// nothing.
-    fn after(event: &Event) -> Option<Stage> {
-        match event {
-            Event::Generated { .. } => Some(Stage::Compiling { done: 0, total: 1 }),
-            Event::Compiled { done, total } => Some(Stage::Compiling { done: *done, total: *total }),
-            Event::Built { .. } | Event::Installed(_) => Some(Stage::Installing),
-            Event::Note(_) => None,
-        }
-    }
 }
 
 struct State {
     stage: Stage,
+    cached: usize,
+    compiling_since: Option<Instant>,
     finished_at: Option<Instant>,
+}
+
+impl State {
+    fn new(stage: Stage) -> Self {
+        Self { stage, cached: 0, compiling_since: None, finished_at: None }
+    }
+
+    fn on_event(&mut self, event: Event) {
+        match event {
+            Event::Planned { cached, total } => {
+                self.cached = cached;
+                self.compiling_since = Some(Instant::now());
+                self.stage = Stage::Compiling { done: 0, total: total - cached };
+            }
+            Event::Compiled { done, total } => {
+                // Workers may report out of order. Count only real work.
+                if let Stage::Compiling { done: seen, .. } = self.stage {
+                    if done == total {
+                        self.stage = Stage::Installing;
+                    } else if done > self.cached + seen {
+                        self.stage = Stage::Compiling { done: done - self.cached, total: total - self.cached };
+                    }
+                }
+            }
+            Event::Built { .. } | Event::Installed(_) => self.stage = Stage::Installing,
+            Event::Generated { .. } | Event::Note(_) => {}
+        }
+    }
 }
 
 pub struct Job {
@@ -91,14 +110,17 @@ impl Job {
     /// priority, so that a game can be played meanwhile.
     pub fn start(rom: &Path, update: Option<&Path>, program_id: u64, name: &str, data_dir: Option<&Path>, toolchain: Toolchain) -> Job {
         let first = if matches!(toolchain, Toolchain::Download(_)) { Stage::Downloading(0.0) } else { Stage::Generating };
-        let state = Arc::new(Mutex::new(State { stage: first, finished_at: None }));
+        let state = Arc::new(Mutex::new(State::new(first)));
         let cancel = Arc::new(AtomicBool::new(false));
         let (progress, stop, rom, update) = (state.clone(), cancel.clone(), rom.to_owned(), update.map(Path::to_owned));
         let (game, data_dir) = (name.to_owned(), data_dir.map(Path::to_owned));
         std::thread::spawn(move || {
             let events = |event: Event| {
-                if let (Some(stage), Ok(mut state)) = (Stage::after(&event), progress.lock()) {
-                    state.stage = stage;
+                if let Event::Planned { cached, total } = event {
+                    log::info!("Reusing {cached}/{total} native objects for {program_id:016X}");
+                }
+                if let Ok(mut state) = progress.lock() {
+                    state.on_event(event);
                 }
             };
             let compiler = match toolchain {
@@ -137,12 +159,24 @@ impl Job {
     /// a job at a stage, with no build behind it.
     #[cfg(test)]
     pub fn at_stage(program_id: u64, stage: Stage) -> Job {
-        let state = Arc::new(Mutex::new(State { stage, finished_at: None }));
+        let state = Arc::new(Mutex::new(State::new(stage)));
         Job { program_id, name: String::new(), announced: false, started: Instant::now(), state, cancel: Arc::new(AtomicBool::new(false)) }
     }
 
     pub fn stage(&self) -> Stage {
         self.state.lock().map(|state| state.stage.clone()).unwrap_or(Stage::Failed("lost track".to_owned()))
+    }
+
+    pub fn progress_detail(&self) -> (usize, Option<u64>) {
+        let Ok(state) = self.state.lock() else { return (0, None) };
+        let eta = match (state.compiling_since, &state.stage) {
+            (Some(start), Stage::Compiling { done, total }) if *done >= 5 && *done < *total => {
+                let elapsed = start.elapsed().as_secs();
+                (elapsed >= 5).then(|| elapsed * (total - done) as u64 / *done as u64)
+            }
+            _ => None,
+        };
+        (state.cached, eta)
     }
 
     /// how long it has run, or ran.
@@ -156,6 +190,35 @@ impl Job {
     pub fn cancel(&self) {
         self.cancel.store(true, Ordering::Relaxed);
     }
+}
+
+#[path = "../hook_stamp.rs"]
+mod hook_stamp;
+
+fn receipt(dll: &Path, stamp: &str) -> Option<String> {
+    let info = dll.metadata().ok()?;
+    let time = info.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+    Some(format!("{stamp} {} {}", info.len(), time.as_nanos()))
+}
+
+// The cache may already contain new sources after a cancelled build. Record
+// successful installs separately, alongside the DLL that actually runs.
+fn hooks_changed(dll: &Path, cache: &Path, stamp: &str) -> bool {
+    let Ok(installed) = std::fs::read_to_string(dll.with_extension("albw-hooks")) else {
+        // Migrate pre-0.2.2 installations without forcing an identical rebuild.
+        return hook_stamp::fingerprint(&cache.join("hand")).as_deref() != Some(stamp);
+    };
+    receipt(dll, stamp).as_deref() != Some(&installed)
+}
+
+pub fn needs_hook_update(root: &Path) -> bool {
+    let id = crate::albw_native::TITLE_ID;
+    let Some(dll) = zakuro_core::recompiled::installed(id) else { return false };
+    let expected = env!("ALBW_HOOK_STAMP");
+    // Only the matching release sources can trigger an unattended build.
+    !expected.is_empty()
+        && hook_stamp::fingerprint(&root.join("overrides")).as_deref() == Some(expected)
+        && hooks_changed(&dll, &build::cache_dir(id), expected)
 }
 
 /// the C hooks of A Link Between Worlds EUR, next to the program or in the
@@ -188,6 +251,12 @@ fn recompile(
     cancel: &AtomicBool,
     events: &(dyn Fn(Event) + Sync),
 ) -> Result<PathBuf, String> {
+    // Multiple portable windows share the same native cache and library.
+    let cache = build::cache_dir(program_id);
+    std::fs::create_dir_all(&cache).map_err(|e| e.to_string())?;
+    let lock = std::fs::File::options().create(true).write(true).truncate(false)
+        .open(cache.join("build.lock")).map_err(|e| e.to_string())?;
+    lock.try_lock().map_err(|_| "another window is already recompiling this game".to_owned())?;
     let changes = Changes::read(rom, update, program_id, data_dir);
     let files = |path: &str| changes.as_ref()?.module(path);
     log::info!("recompiling {name} with {}", compiler.describe());
@@ -206,7 +275,22 @@ fn recompile(
         );
         options.mods = recomp3ds::Mods { code: changes.code.as_deref(), exheader: changes.exheader.as_deref(), romfs: Some(&files) };
     }
-    build::build(rom, &options, events)
+    let stamp = overrides_dir.as_deref().and_then(hook_stamp::fingerprint);
+    if stamp.is_some() {
+        if let Some(old) = zakuro_core::recompiled::installed(program_id) {
+            let path = old.with_extension("albw-hooks");
+            if !path.exists() {
+                std::fs::write(path, "pending").map_err(|e| e.to_string())?;
+            }
+        }
+    }
+    let installed = build::build(rom, &options, events)?;
+    if let Some(value) = stamp.and_then(|s| receipt(&installed, &s)) {
+        if let Err(e) = std::fs::write(installed.with_extension("albw-hooks"), value) {
+            log::warn!("Could not record the installed hook version: {e}");
+        }
+    }
+    Ok(installed)
 }
 
 /// what a game's mods change in what gets recompiled.
@@ -312,13 +396,45 @@ mod tests {
     use zakuro_fs::romfs_build::{self, BuildFile};
 
     #[test]
-    fn the_build_moves_the_stage_along() {
-        let generated = Event::Generated { files: 279, bytes: 1, overrides: 0 };
-        assert_eq!(Stage::after(&generated), Some(Stage::Compiling { done: 0, total: 1 }));
-        assert_eq!(Stage::after(&Event::Compiled { done: 140, total: 279 }), Some(Stage::Compiling { done: 140, total: 279 }));
-        assert_eq!(Stage::after(&Event::Installed("/x".into())), Some(Stage::Installing));
-        assert_eq!(Stage::after(&Event::Note("hm".to_owned())), None);
-        assert!(Stage::Compiling { done: 140, total: 279 }.fraction() > 0.5);
+    fn progress_counts_only_uncached_work_and_never_moves_backwards() {
+        let mut state = State::new(Stage::Generating);
+        state.on_event(Event::Planned { cached: 626, total: 634 });
+        state.on_event(Event::Compiled { done: 626, total: 634 });
+        assert_eq!(state.stage, Stage::Compiling { done: 0, total: 8 });
+        for done in [631, 630] {
+            state.on_event(Event::Compiled { done, total: 634 });
+            assert_eq!(state.stage, Stage::Compiling { done: 5, total: 8 });
+            assert!(state.stage.fraction() > 0.5);
+        }
+        for done in [634, 633] {
+            state.on_event(Event::Compiled { done, total: 634 });
+            assert_eq!(state.stage, Stage::Installing);
+        }
+    }
+
+    #[test]
+    fn only_a_successful_install_acknowledges_changed_hooks() {
+        let cache = std::env::temp_dir().join(format!("albw-hooks-{}", std::process::id()));
+        let hand = cache.join("hand");
+        std::fs::create_dir_all(&hand).unwrap();
+        let dll = cache.join("installed.dll");
+        let marker = dll.with_extension("albw-hooks");
+        std::fs::write(&dll, "original").unwrap();
+        std::fs::write(hand.join("item.c"), "v1").unwrap();
+        std::fs::write(hand.join("item.o"), "compiled").unwrap();
+        let old = hook_stamp::fingerprint(&hand).unwrap();
+        assert!(!hooks_changed(&dll, &cache, &old));
+        std::fs::write(&marker, "pending").unwrap();
+        std::fs::write(hand.join("common.h"), "v2").unwrap();
+        let new = hook_stamp::fingerprint(&hand).unwrap();
+        assert_ne!(old, new);
+        assert!(hooks_changed(&dll, &cache, &new));
+        std::fs::write(&marker, receipt(&dll, &new).unwrap()).unwrap();
+        assert!(!hooks_changed(&dll, &cache, &new));
+        assert!(hooks_changed(&dll, &cache, &old));
+        std::fs::write(&dll, "replacement").unwrap();
+        assert!(hooks_changed(&dll, &cache, &new));
+        std::fs::remove_dir_all(cache).unwrap();
     }
 
     /// the id of the game the tests make, which no real game has.

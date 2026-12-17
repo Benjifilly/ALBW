@@ -43,7 +43,7 @@ Using the ZIP instead? Extract the entire archive, open PowerShell in the folder
 2. Select **Recompile** under Play. If needed, install MinGW-w64 GCC or accept the offered Zig compiler download. Wait for **Native PC Port** to appear.
 3. Choose **Multiplayer** to set up a room, or **Play** to start solo.
 
-Keep the `overrides/` directory beside the executable. It contains the co-op hooks that the local recompilation step uses.
+Keep the `overrides/` directory beside the executable. After the first compilation, the Windows portable client can update the co-op hooks automatically. It checks the files at startup and reuses compiled code from the local cache. Wait for the progress bar to finish before joining a room. See [native updates](docs/RELEASES.md#native-updates) for manual builds and troubleshooting.
 
 ## Play together
 

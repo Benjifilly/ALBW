@@ -232,6 +232,7 @@ fn run_inner(linked: Option<Linked>, overlay_choice: OverlayChoice) {
         },
         jobs: Vec::new(),
         waiting: Vec::new(),
+        checked_hooks: false,
         download_compiler: false,
         gui: None,
         backend: None,
@@ -823,6 +824,7 @@ struct App {
     jobs: Vec<Job>,
     /// the games waiting for their turn to recompile, the next one first.
     waiting: Vec<Wanted>,
+    checked_hooks: bool,
     /// the player said yes to downloading a compiler for the next recompile.
     download_compiler: bool,
     gui: Option<Gui>,
@@ -2025,6 +2027,24 @@ impl App {
         self.next_recompile();
     }
 
+    // Updater initialization already limits this to portable player one.
+    // Wait for a unique, playable EUR title and never opt into a download.
+    fn refresh_hooks(&mut self) {
+        if self.checked_hooks || !self.settings.auto_updates || self.game.is_some() {
+            return;
+        }
+        let Some(root) = self.updates.portable_root() else { return };
+        let mut titles = self.library.games.iter().filter(|g| g.program_id == albw_native::TITLE_ID && g.problem.is_none());
+        let Some(game) = titles.next() else { return };
+        if titles.next().is_some() || !game.recompiled || !self.effective_settings(Some(game.program_id)).recompiled {
+            return;
+        }
+        self.checked_hooks = true;
+        if recompile::needs_hook_update(root) {
+            self.recompile(vec![game.wanted()], false);
+        }
+    }
+
     /// starts the game next in line, when none is recompiling.
     fn next_recompile(&mut self) {
         if self.waiting.is_empty() || self.jobs.iter().any(|job| !job.stage().finished()) {
@@ -2498,6 +2518,7 @@ impl App {
         }
         self.library.poll();
         if self.library.changed {
+            self.refresh_hooks();
             self.refresh_mod_count();
         }
         self.poll_jobs();

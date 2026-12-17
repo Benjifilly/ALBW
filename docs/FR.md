@@ -49,7 +49,9 @@ Pour essayer seul, ouvre **ALBW.exe** deux fois. Crée un salon dans la premièr
 
 Ferme les fenêtres du jeu et copie les dossiers `user/`, `players/` et `states/` s’ils existent. La progression, les ennemis et certains changements de zone peuvent se désynchroniser.
 
-**Passage à la v0.2.1** — Chaque joueur doit mettre à jour ALBW, puis utiliser **Library → Recompile again** une fois sur son PC pour activer la rotation de la tornade de feu. La mise à jour automatique installe le client et les fichiers nécessaires. La compilation utilise ta propre copie du jeu.
+**À partir de la v0.2.2**, si les mises à jour automatiques sont activées, la première fenêtre de la version portable vérifie les fichiers de la coop. Avec une seule copie EUR détectée et déjà compilée en mode natif, ALBW lance la mise à jour nécessaire en arrière-plan. Attends la fin de la barre de progression avant de rejoindre un salon. Le nombre indiqué par **reused** correspond aux fichiers déjà compilés qui servent à nouveau.
+
+Une mise à jour de l’interface seule ne demande aucune compilation. Conserve le cache local dans `%LOCALAPPDATA%\3dsrecomp`. Un changement de compilateur, de code du jeu ou une suppression du cache peut imposer une compilation complète. En cas d’échec ou si tu as plusieurs copies du jeu, sélectionne la bonne copie dans **Library → Recompile again**.
 
 Si tu compiles depuis les sources, les mises à jour restent manuelles. Avec Git, exécute `git pull --ff-only` puis `.\run-albw.cmd`. Avec un ZIP, extrais la nouvelle version dans un autre dossier. Si les fichiers de `overrides/` ont changé, utilise **Library → Recompile again**. Assure-toi que chaque joueur a effectué la même mise à jour.
 

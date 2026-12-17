@@ -130,6 +130,10 @@ impl Updater {
         self.set_enabled(enabled);
     }
 
+    pub fn portable_root(&self) -> Option<&Path> {
+        self.root.as_deref()
+    }
+
     pub fn set_enabled(&mut self, enabled: bool) {
         let Some(root) = self.root.clone() else { return };
         if !enabled {

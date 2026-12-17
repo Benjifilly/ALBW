@@ -19,6 +19,8 @@ pub enum Event {
     Generated { files: usize, bytes: usize, overrides: usize },
     /// something worth knowing that does not stop it.
     Note(String),
+    /// Object fingerprints have been checked, before the first compiler starts.
+    Planned { cached: usize, total: usize },
     Compiled { done: usize, total: usize },
     /// the library is linked.
     Built { library: PathBuf, took: Duration },
@@ -93,7 +95,21 @@ pub fn generate(
     }
 
     let mut analyses: Vec<Analysis> = programs.iter().map(|(_, program)| discover::analyze(program)).collect();
-    let functions = apply_hints(&title, &mut programs, &mut analyses);
+    // A new hint near the start renumbers almost every function and changes
+    // every C unit. On ALBW hook refreshes, keep only the local hints that
+    // were part of the last layout. Still regenerate from the current game,
+    // mods, overrides and bundled hints and verify every object fingerprint.
+    let mut local = hints(title.program_id());
+    if title.program_id() == 0x0004_0000_000E_C400
+        && overrides.is_some()
+        && !compile::cache_disabled()
+        && dir.join("code000.o.hash").is_file()
+    {
+        if let Ok(header) = std::fs::read_to_string(dir.join("functions.h")) {
+            pin_layout(&mut local, &header);
+        }
+    }
+    let functions = apply_local_hints(&title, &mut programs, &mut analyses, local);
     if functions > 0 {
         events(Event::Note(format!("{functions} of the places Zakuro interpreted start new functions")));
     }
@@ -217,7 +233,8 @@ pub fn build(rom: &Path, options: &Options, events: &(dyn Fn(Event) + Sync)) -> 
         events(Event::Compiled { done, total });
         !stopped()
     };
-    let stats = compile::compile_with_stats(&compiler, &generated.dir, &generated.sources, &library, &progress, options.background)?;
+    let plan = |cached, total| events(Event::Planned { cached, total });
+    let stats = compile::compile_planned(&compiler, &generated.dir, &generated.sources, &library, &progress, options.background, &plan)?;
     if stats.cached > 0 {
         events(Event::Note(format!(
             "reused {} of {} cached objects ({} compiled{})",
@@ -228,12 +245,31 @@ pub fn build(rom: &Path, options: &Options, events: &(dyn Fn(Event) + Sync)) -> 
         )));
     }
     events(Event::Built { library: library.clone(), took: start.elapsed() });
+    if stopped() {
+        return Err("stopped".to_owned());
+    }
     if options.dir.is_some() {
         return Ok(library);
     }
     let installed = install(&library, program_id)?;
     events(Event::Installed(installed.clone()));
     Ok(installed)
+}
+
+fn pin_layout(hints: &mut Vec<u32>, header: &str) {
+    let starts: std::collections::HashSet<_> = header.lines().filter_map(|line| {
+        let name = line.strip_prefix("void ")?.strip_suffix("(Context *ctx);")?;
+        let (mode, hex) = name.split_once('_')?;
+        let bit = match mode {
+            "f" => 0,
+            "t" => 1,
+            _ => return None,
+        };
+        Some(u32::from_str_radix(hex, 16).ok()? | bit)
+    }).collect();
+    if !starts.is_empty() {
+        hints.retain(|address| starts.contains(address));
+    }
 }
 
 /// takes in where the emulator had to interpret the title's last library,
@@ -244,11 +280,14 @@ pub fn build(rom: &Path, options: &Options, events: &(dyn Fn(Event) + Sync)) -> 
 /// svcs, while Zakuro used to note where it finished a block the budget did
 /// not cover, which as labels split the hot loops into single instructions.
 pub fn apply_hints(title: &Title, programs: &mut [(String, Program)], analyses: &mut [Analysis]) -> usize {
+    apply_local_hints(title, programs, analyses, hints(title.program_id()))
+}
+
+fn apply_local_hints(title: &Title, programs: &mut [(String, Program)], analyses: &mut [Analysis], mut hinted: Vec<u32>) -> usize {
     let Some(index) = programs.iter().position(|(name, _)| name == "executable") else { return 0 };
     let program = &mut programs[index].1;
     let text = program.text.base..program.text.end();
     // this player's and everyone's who ran the same code
-    let mut hinted = hints(title.program_id());
     hinted.extend(bundled(title.program_id(), code_hash(program)));
     hinted.retain(|&address| text.contains(&(address & !1)));
     hinted.sort_unstable();
@@ -343,8 +382,7 @@ pub fn install(library: &Path, program_id: u64) -> Result<PathBuf, String> {
     let partial = target.with_extension(format!("{}.new", std::env::consts::DLL_EXTENSION));
     std::fs::create_dir_all(&dir)
         .and_then(|()| std::fs::copy(library, &partial))
-        .and_then(|_| step_aside(&target))
-        .and_then(|()| std::fs::rename(&partial, &target))
+        .and_then(|_| replace_library(&partial, &target))
         .map_err(|error| format!("could not install {}, {error}", target.display()))?;
     Ok(target)
 }
@@ -353,9 +391,9 @@ pub fn install(library: &Path, program_id: u64) -> Result<PathBuf, String> {
 /// refuses to replace a library a game being played has loaded, but lets it
 /// be renamed, and the game keeps running it until it loads the new one.
 /// those moved away earlier go when nothing holds them any more.
-fn step_aside(target: &Path) -> std::io::Result<()> {
+fn replace_library(partial: &Path, target: &Path) -> std::io::Result<()> {
     if !cfg!(windows) || !target.exists() {
-        return Ok(());
+        return std::fs::rename(partial, target);
     }
     let aside = |n: u32| target.with_extension(format!("{}.old{n}", std::env::consts::DLL_EXTENSION));
     for n in 0..16 {
@@ -363,12 +401,37 @@ fn step_aside(target: &Path) -> std::io::Result<()> {
         let _ = std::fs::remove_file(aside(n));
     }
     let free = (0..16).map(aside).find(|path| !path.exists()).unwrap_or_else(|| aside(16));
-    std::fs::rename(target, free)
+    std::fs::rename(target, &free)?;
+    if let Err(error) = std::fs::rename(partial, target) {
+        std::fs::rename(&free, target)?;
+        return Err(error);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_install_restores_the_installed_library() {
+        let dir = std::env::temp_dir().join(format!("albw-install-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("test.dll");
+        std::fs::write(&path, "original").unwrap();
+        assert!(replace_library(&dir.join("missing.dll"), &path).is_err());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "original");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn layout_keeps_old_arm_and_thumb_hints_without_promoting_new_ones() {
+        let mut hints = vec![0x100000, 0x100001, 0x1001f5, 0x100223];
+        pin_layout(&mut hints, "not a generated header");
+        assert_eq!(hints.len(), 4);
+        pin_layout(&mut hints, "void f_00100000(Context *ctx);\nvoid t_00100222(Context *ctx);\n");
+        assert_eq!(hints, [0x100000, 0x100223]);
+    }
 
     /// a game's hints in the list go to the code they were gathered on, a
     /// revision or update of it with other code gets none of them.

@@ -3805,7 +3805,13 @@ fn progress_text(job: &Job) -> String {
         Stage::Failed(error) => format!("Failed: {error}"),
     };
     let seconds = job.elapsed().as_secs();
-    format!("{text}  ·  {}:{:02}", seconds / 60, seconds % 60)
+    let (cached, eta) = job.progress_detail();
+    let reused = if cached > 0 { format!("  ·  {cached} reused") } else { String::new() };
+    let time = eta.map_or_else(
+        || format!("{}:{:02}", seconds / 60, seconds % 60),
+        |s| format!("~{}:{:02} left", s / 60, s % 60),
+    );
+    format!("{text}{reused}  ·  {time}")
 }
 
 /// A key as a person would call it.

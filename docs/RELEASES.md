@@ -8,9 +8,15 @@ In the first player's window, **Settings → General → Automatic updates** con
 
 The client accepts a newer `vMAJOR.MINOR.PATCH` tag and the exact Windows ZIP published by this repository. It checks the size and SHA-256 digest from GitHub before staging and checks the digest again before installing. This verifies the download against the release metadata and relies on the security of the GitHub repository.
 
-The installer runs after normal exit. Close all local players, wait a few seconds and relaunch. Only the executable, hook sources and distribution documents are replaced. Player settings, saves and mods stay in place. If hooks changed, use **Library → Recompile again**. Git checkouts, source builds and playtest instances skip automatic installation.
+The installer runs after normal exit. Close all local players, wait a few seconds and relaunch. Only the executable, hook sources and distribution documents are replaced. Player settings, saves and mods stay in place. Git checkouts, source builds and playtest instances skip automatic installation.
 
-**Upgrading to v0.2.1** — Update ALBW on each PC, then use **Library → Recompile again** once per PC to enable the Fire Rod animation. The portable updater installs the hook sources (version 16). The game itself is compiled locally.
+## Native updates
+
+Starting with v0.2.2, the first portable window checks for changed co-op hooks when automatic updates are on. It needs one playable EUR game in the library, native execution enabled and a previous local compilation. Wait for the progress bar to finish before starting a co-op session. Menu-only updates leave the installed hooks alone. Initial game compilation still requires **Recompile**. With multiple copies, a custom build or automatic updates off, use **Library → Recompile again** on the desired game.
+
+Keep the local build cache under `%LOCALAPPDATA%\3dsrecomp`. The client checks compiler settings, code and included headers before reusing compiled objects. Cache loss, a different compiler, changes to game code or a new generator can still require a full build. The progress bar counts the remaining compilation work separately from reused files. The time estimate excludes final linking.
+
+For troubleshooting, setting `ALBW_FULL_OPT=1` before a manual build restores GCC's previous optimization level for generated code. Setting `RECOMP3DS_NO_CACHE=1` forces fresh analysis with all local hints and a full build. Remove these temporary overrides after testing.
 
 If you go offline, the existing client remains usable. If an install fails, see `albw-update.log`. For manual recovery, extract a fresh ZIP into another directory and copy your personal folders after backing them up. The updater requires Windows PowerShell, the Windows system curl and write access to the install folder.
 

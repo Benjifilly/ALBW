@@ -7,7 +7,13 @@
 use std::path::PathBuf;
 use std::process::Command;
 
+mod hook_stamp;
+
 fn main() {
+    println!("cargo:rerun-if-changed=hook_stamp.rs");
+    println!("cargo:rerun-if-changed=../../overrides");
+    let hooks = hook_stamp::fingerprint(std::path::Path::new("../../overrides")).unwrap_or_default();
+    println!("cargo:rustc-env=ALBW_HOOK_STAMP={hooks}");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=FRESC_ICON");
     let windows = std::env::var("CARGO_CFG_TARGET_FAMILY").is_ok_and(|family| family == "windows");
