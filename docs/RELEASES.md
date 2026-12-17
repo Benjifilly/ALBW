@@ -10,6 +10,8 @@ The client accepts a newer `vMAJOR.MINOR.PATCH` tag and the exact Windows ZIP pu
 
 The installer runs after normal exit. Close all local players, wait a few seconds and relaunch. Only the executable, hook sources and distribution documents are replaced. Player settings, saves and mods stay in place. If hooks changed, use **Library → Recompile again**. Git checkouts, source builds and playtest instances skip automatic installation.
 
+**Upgrading to v0.2.1** — Update ALBW on each PC, then use **Library → Recompile again** once per PC to enable the Fire Rod animation. The portable updater installs the hook sources (version 16). The game itself is compiled locally.
+
 If you go offline, the existing client remains usable. If an install fails, see `albw-update.log`. For manual recovery, extract a fresh ZIP into another directory and copy your personal folders after backing them up. The updater requires Windows PowerShell, the Windows system curl and write access to the install folder.
 
 ## Maintainers

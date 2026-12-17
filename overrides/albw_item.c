@@ -112,6 +112,10 @@ static void itm_clear_row_state(Context *ctx, uint32_t row) {
     mem_write32(ctx, row + IR_BUILT_RES, 0u);
     mem_write32(ctx, row + IR_ANIM, 0u);
     mem_write32(ctx, row + IR_BUILT_ANIM, 0u);
+    for (uint32_t i = 0; i < 3u; i++) {
+        mem_write32(ctx, row + IR_FLAME_ANIMS + i * 4u, 0u);
+        mem_write32(ctx, row + IR_BUILT_FLAME + i * 4u, 0u);
+    }
     mem_write32(ctx, row + IR_SHOWN, 0u);
     mem_write32(ctx, row + IR_LAST_MASK, 0xFFFFFFFFu);
     mem_write32(ctx, row + IR_ACTUAL_MESHES, 0u);
@@ -234,6 +238,14 @@ static void itm_destroy_row(Context *ctx, uint32_t block, uint32_t row, uint32_t
         coop_scrub_renderer(ctx, model);
         itm_count(ctx, block, IC_DESTROYED);
     }
+    for (uint32_t i = 0; switched && i < 3u; i++) {
+        uint32_t layer = mem_read32(ctx, row + IR_FLAME_ANIMS + i * 4u);
+        if (layer >= block + ITM_HEAP_OFF && layer < block + ITM_SIZE) {
+            ctx->r[0] = heap;
+            ctx->r[1] = layer;
+            I_GUEST(ALBW_FN_EXP_HEAP_FREE);
+        }
+    }
     if (anim >= block + ITM_HEAP_OFF && anim < block + ITM_SIZE && switched) {
         ctx->r[0] = heap;
         ctx->r[1] = anim;
@@ -247,7 +259,7 @@ static void itm_destroy_row(Context *ctx, uint32_t block, uint32_t row, uint32_t
     itm_clear_row_state(ctx, row);
 }
 
-static uint32_t itm_build_anim(Context *ctx, uint32_t block, uint32_t heap, uint32_t wrapper, uint32_t ret) {
+static uint32_t itm_build_anim(Context *ctx, uint32_t block, uint32_t heap, uint32_t wrapper, uint32_t bind_model, uint32_t ret) {
     if (!itm_heap(wrapper)) {
         return 0u;
     }
@@ -271,7 +283,7 @@ static uint32_t itm_build_anim(Context *ctx, uint32_t block, uint32_t heap, uint
     ctx->r[0] = anim;
     ctx->r[1] = 0xFFFFFFFFu;
     ctx->r[2] = 0xFFFFFFFFu;
-    ctx->r[3] = 0u;
+    ctx->r[3] = bind_model;
     I_GUEST_OR(WALL_FN_ANIM_BIND, 0u);
 
     uint32_t sel = block + ITM_ANIM_SEL;
@@ -345,8 +357,16 @@ static uint32_t itm_build_row(Context *ctx, uint32_t block, uint32_t row, uint32
     uint32_t model = ctx->r[0];
 
     uint32_t anim = 0u;
-    if (model >= block + ITM_HEAP_OFF && model < block + ITM_SIZE && mem_read32(ctx, model) == ALBW_G3D_VTABLE && mem_read32(ctx, model + 0x16Cu) == 0u && itm_heap(anim_wrap)) {
-        anim = itm_build_anim(ctx, block, heap, anim_wrap, ret);
+    if (model >= block + ITM_HEAP_OFF && model < block + ITM_SIZE && mem_read32(ctx, model) == ALBW_G3D_VTABLE && mem_read32(ctx, model + 0x16Cu) == 0u) {
+        if (itm_heap(anim_wrap)) {
+            anim = itm_build_anim(ctx, block, heap, anim_wrap, 0u, ret);
+        }
+        for (uint32_t i = 0; i < 3u && !ctx->exit; i++) {
+            uint32_t wrapper = mem_read32(ctx, row + IR_FLAME_WRAPPERS + i * 4u);
+            uint32_t layer = itm_build_anim(ctx, block, heap, wrapper, i == 0 ? model : 0u, ret);
+            mem_write32(ctx, row + IR_FLAME_ANIMS + i * 4u, layer);
+            mem_write32(ctx, row + IR_BUILT_FLAME + i * 4u, wrapper);
+        }
         if (ctx->exit) {
             return 0u;
         }
@@ -504,7 +524,12 @@ void albw_item_frame(Context *ctx, uint32_t player, uint32_t ret) {
             continue;
         }
 
-        if (model && (mem_read32(ctx, row + IR_BUILT_KEY) != key
+        int flame_changed = 0;
+        for (uint32_t k = 0; model && k < 3u; k++) {
+            flame_changed |= mem_read32(ctx, row + IR_BUILT_FLAME + k * 4u)
+                != mem_read32(ctx, row + IR_FLAME_WRAPPERS + k * 4u);
+        }
+        if (model && (flame_changed || mem_read32(ctx, row + IR_BUILT_KEY) != key
             || mem_read32(ctx, row + IR_BUILT_RES) != resource
             || mem_read32(ctx, row + IR_BUILT_ANIM) != anim_wrap)) {
             itm_destroy_row(ctx, block, row, heap, ret);
@@ -543,21 +568,35 @@ void albw_item_frame(Context *ctx, uint32_t player, uint32_t ret) {
         }
         mem_write32(ctx, model + 0x164u, mem_read32(ctx, model + 0x164u) | 0x40000000u);
         uint32_t lean_bits = mem_read32(ctx, row + IR_LEAN);
-        mem_write32(ctx, model + 0x134u, lean_bits ? lean_bits : 0x3F800000u);
+        mem_write32(ctx, model + 0x134u, lean_bits || mem_read32(ctx, row + IR_FLAME_ANIMS) ? lean_bits : 0x3F800000u);
 
-        uint32_t anim = mem_read32(ctx, row + IR_ANIM);
-        if (anim && mem_read32(ctx, row + IR_BLINK_VALID) == 1u && mem_read32(ctx, anim + 0x0Cu) == 1u) {
-            uint32_t active = mem_read32(ctx, anim + 0x14u);
-            if (itm_heap(active)) {
-                mem_write32(ctx, active + 0x08u, mem_read32(ctx, row + IR_BLINK_FRAME));
-                mem_write32(ctx, active + 0x0Cu, mem_read32(ctx, row + IR_BLINK_PREV));
-                mem_write32(ctx, active + 0x10u, 0u);
-                mem_write8(ctx, active + 0x26u, 1u);
-                ctx->r[0] = anim;
-                ctx->r[1] = model;
-                ctx->r[2] = 0u;
-                I_GUEST(ALBW_FN_ANIM_EVAL);
+        /* Sample all tracks before calculating the model. Never advance on the
+           receiver's clock: a delayed packet must still match its transform. */
+        for (uint32_t k = 0; k < 4u; k++) {
+            if (!k && mem_read32(ctx, row + IR_BLINK_VALID) != 1u) {
+                continue;
             }
+            uint32_t track = k ? IR_FLAME_ANIMS + (k - 1u) * 4u : IR_ANIM;
+            uint32_t anim = mem_read32(ctx, row + track);
+            if (!anim || mem_read32(ctx, anim + 0x0Cu) != 1u) {
+                continue;
+            }
+            uint32_t active = mem_read32(ctx, anim + 0x14u);
+            if (!itm_heap(active)) {
+                continue;
+            }
+            uint32_t frame = mem_read32(ctx, row + (k ? IR_FLAME_FRAMES + (k - 1u) * 4u : IR_BLINK_FRAME));
+            /* The skeletal evaluator skips unchanged frames. Preserve the last
+               sample, even across a 60-frame wrap, before setting this one. */
+            uint32_t previous = k ? mem_read32(ctx, active + 0x08u) : mem_read32(ctx, row + IR_BLINK_PREV);
+            mem_write32(ctx, active + 0x08u, frame);
+            mem_write32(ctx, active + 0x0Cu, previous);
+            mem_write32(ctx, active + 0x10u, 0u);
+            mem_write8(ctx, active + 0x26u, 1u);
+            ctx->r[0] = anim;
+            ctx->r[1] = model;
+            ctx->r[2] = 0u;
+            I_GUEST(ALBW_FN_ANIM_EVAL);
         }
 
         ctx->r[0] = model;

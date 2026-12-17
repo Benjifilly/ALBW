@@ -57,6 +57,8 @@ const IR_BLINK_PREV: u32 = 0x64;
 const IR_BLINK_RATE: u32 = 0x68;
 const IR_BLINK_LEN: u32 = 0x6C;
 const IR_LEASE: u32 = 0x70;
+const IR_FLAME_WRAPPERS: u32 = 0x74;
+const IR_FLAME_FRAMES: u32 = 0x80;
 
 const ROW_LEASE: u32 = 30;
 pub const MAX_HELD_TOOLS: usize = 4;
@@ -262,6 +264,44 @@ impl ChainLink {
     }
 }
 
+/// Independent clocks on the fire pillar actor. A fade at frame zero is
+/// opaque, which also resets a pooled model after an earlier cast.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct FlamePhase {
+    pub spin: f32,
+    pub scroll: f32,
+    pub fade: f32,
+}
+
+impl FlamePhase {
+    fn sane(self) -> bool {
+        (0.0..=60.0).contains(&self.spin)
+            && (0.0..=600.0).contains(&self.scroll)
+            && (0.0..=60.0).contains(&self.fade)
+    }
+
+    fn interpolate(self, next: Self, t: f32) -> Self {
+        let cycle = |a: f32, b: f32, period: f32| {
+            let delta = if a - b > period * 0.5 { b + period - a } else { b - a };
+            (a + delta * t).rem_euclid(period)
+        };
+        Self {
+            spin: cycle(self.spin, next.spin, 60.0),
+            scroll: cycle(self.scroll, next.scroll, 600.0),
+            fade: self.fade + (next.fade - self.fade) * t,
+        }
+    }
+}
+
+fn read_flame(memory: &mut Memory, actor: u32) -> Option<FlamePhase> {
+    let mut track = |offset| {
+        let anim = read_u32(memory, actor + offset)?;
+        read_blink(memory, anim).map(|phase| phase.frame)
+    };
+    let phase = FlamePhase { spin: track(0x440)?, scroll: track(0x438)?, fade: track(0x43C).unwrap_or(0.0) };
+    phase.sane().then_some(phase)
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProjectilePose {
     pub serial: u32,
@@ -272,6 +312,8 @@ pub struct ProjectilePose {
     pub matrix: [f32; 12],
     pub scale: [f32; 3],
     pub blink: Option<BlinkPhase>,
+    #[serde(skip)] // optional packet trailer, see Packet::encode
+    pub flame: Option<FlamePhase>,
     pub chain: Vec<ChainLink>,
 }
 
@@ -282,6 +324,7 @@ impl ProjectilePose {
             && self.lean.is_finite()
             && (0.0..=2.0).contains(&self.lean)
             && transform_sane(&self.matrix, &self.scale, 64.0)
+            && self.flame.is_none_or(|f| self.kind == KIND_FIRE_PILLAR && f.sane())
             && self.blink.is_none_or(|b| self.kind == KIND_BOMB_S && b.sane())
             && (self.chain.is_empty() || (self.kind == KIND_HOOK && self.chain.len() <= MAX_CHAIN_LINKS && self.chain.iter().all(ChainLink::sane)))
     }
@@ -658,6 +701,37 @@ fn resolve_live_actor_resource(memory: &mut Memory, kind: u16, expected: &str) -
     None
 }
 
+/// The archive initially binds all tracks to the base resource. The native
+/// binder retargets the skeleton to its variant on first use (including a
+/// local cast). Never take resource pointers from peers.
+fn flame_wrappers(memory: &mut Memory, variant: u8, resource: u32) -> Option<[u32; 3]> {
+    if variant > 2 {
+        return None;
+    }
+    let profile = read_u32(memory, PROFILE_TABLE + KIND_FIRE_PILLAR as u32 * 4)?;
+    let group = read_u32(memory, profile + 0x1C8).filter(|&p| is_heap_ptr(p))?;
+    let models = read_u32(memory, group + 0xD0).filter(|&p| is_heap_ptr(p))?;
+    let base = read_u32(memory, models)?;
+    if read_u32(memory, group + 0xC8)? != 3 || read_u32(memory, group + 0xD4)? != 7
+        || read_u32(memory, models + variant as u32 * 4)? != resource
+        || !valid_g3d_resource(memory, base, "EfFlamePillar")
+    {
+        return None;
+    }
+    let table = read_u32(memory, group + 0xDC).filter(|&p| is_heap_ptr(p))?;
+    let mut wrappers = [0; 3];
+    for (out, (index, length)) in wrappers.iter_mut().zip([(variant, 60.0), (3 + variant, 600.0), (6, 60.0)]) {
+        let wrapper = read_u32(memory, table + index as u32 * 4).filter(|&p| is_heap_ptr(p))?;
+        let raw = read_u32(memory, wrapper).filter(|&p| is_heap_ptr(p))?;
+        let bound = read_u32(memory, wrapper + 4)?;
+        if (bound != base && bound != resource) || read_f32(memory, raw + 8)? != length {
+            return None;
+        }
+        *out = wrapper;
+    }
+    Some(wrappers)
+}
+
 fn resolve_projectile_resource(memory: &mut Memory, player: u32, kind: u16, variant: u8) -> Option<(u32, u32)> {
     let name = projectile_variant_name(kind, variant)?;
     match kind {
@@ -785,6 +859,7 @@ struct RowReq {
     scale: [f32; 3],
     lean: f32,
     blink: Option<BlinkPhase>,
+    flame: Option<([u32; 3], FlamePhase)>,
 }
 
 #[derive(Default)]
@@ -1067,7 +1142,8 @@ impl Items {
                 self.next_serial = self.next_serial.wrapping_add(1).max(1);
                 self.next_serial
             });
-            let pose = ProjectilePose { serial, kind, variant, mesh_mask, lean, matrix, scale, blink, chain };
+            let flame = if kind == KIND_FIRE_PILLAR { read_flame(memory, actor) } else { None };
+            let pose = ProjectilePose { serial, kind, variant, mesh_mask, lean, matrix, scale, blink, flame, chain };
             if pose.sane() {
                 out.push(pose);
             }
@@ -1120,6 +1196,7 @@ impl Items {
                     scale: tool.scale,
                     lean: 1.0,
                     blink: None,
+                    flame: None,
                 });
             }
             for proj in projectiles {
@@ -1141,6 +1218,7 @@ impl Items {
                     scale: proj.scale,
                     lean: proj.lean,
                     blink: proj.blink,
+                    flame: proj.flame.and_then(|phase| flame_wrappers(memory, proj.variant, resource).map(|w| (w, phase))),
                 });
                 if proj.kind == KIND_HOOK && !proj.chain.is_empty() {
                     if let Some(chain_res) = resolve_hook_archive_resource(memory, snap.player_ptr, "Chain") {
@@ -1160,6 +1238,7 @@ impl Items {
                                 scale: link.scale,
                                 lean: 1.0,
                                 blink: None,
+                                flame: None,
                             });
                         }
                     }
@@ -1201,6 +1280,15 @@ impl Items {
                 && (0..3).all(|i| write_f32(memory, row + IR_SCALE + i as u32 * 4, req.scale[i]))
                 && write_f32(memory, row + IR_LEAN, req.lean)
                 && write_u32(memory, row + IR_LEASE, ROW_LEASE);
+            let wrappers = req.flame.map_or([0; 3], |(w, _)| w);
+            for (i, wrapper) in wrappers.into_iter().enumerate() {
+                ok &= write_u32(memory, row + IR_FLAME_WRAPPERS + i as u32 * 4, wrapper);
+            }
+            if let Some((_, phase)) = req.flame {
+                ok &= write_f32(memory, row + IR_FLAME_FRAMES, phase.spin)
+                    && write_f32(memory, row + IR_FLAME_FRAMES + 4, phase.scroll)
+                    && write_f32(memory, row + IR_FLAME_FRAMES + 8, phase.fade);
+            }
             if let Some(b) = req.blink {
                 ok &= write_u32(memory, row + IR_BLINK_INDEX, b.index as u32)
                     && write_f32(memory, row + IR_BLINK_FRAME, b.frame)
@@ -1340,6 +1428,10 @@ pub fn interpolate_projectiles(a: &[ProjectilePose], b: &[ProjectilePose], t: f3
                     matrix: lerp_mat12(&pa.matrix, &pb.matrix, t),
                     scale: lerp_vec3(&pa.scale, &pb.scale, t),
                     blink,
+                    flame: match (pa.flame, pb.flame) {
+                        (Some(a), Some(b)) if pa.variant == pb.variant => Some(a.interpolate(b, t)),
+                        (_, b) => b,
+                    },
                     chain,
                 }
             } else {
@@ -1355,6 +1447,14 @@ mod tests {
     use crate::albw_native::write_u8;
     use zakuro_common::memory_map::FCRAM_PADDR;
     use zakuro_core::memory::{MemoryRegion, MemoryState, Permission};
+
+    #[test]
+    fn fire_pillar_wraps_forward_while_material_and_fade_keep_running() {
+        let a = FlamePhase { spin: 59.0, scroll: 58.0, fade: 22.0 };
+        let b = FlamePhase { spin: 1.0, scroll: 60.0, fade: 24.0 };
+        assert_eq!(a.interpolate(b, 0.5), FlamePhase { spin: 0.0, scroll: 59.0, fade: 23.0 });
+        assert!(!FlamePhase { fade: 61.0, ..a }.sane());
+    }
 
     fn test_memory() -> (Memory, u32) {
         let mut memory = Memory::new(false, 64 * 1024 * 1024);
@@ -1390,6 +1490,7 @@ mod tests {
             lean: 1.0,
             matrix: id_mat,
             scale: [1.0, 1.0, 1.0],
+            flame: None,
             blink: Some(BlinkPhase { index: 0, frame: 12.0, previous: 11.0, rate: 1.0, length: 30.0 }),
             chain: Vec::new(),
         };
@@ -1537,6 +1638,7 @@ mod tests {
             matrix: mat,
             scale: [1.0, 1.0, 1.0],
             blink: None,
+            flame: None,
             chain: Vec::new(),
         };
         assert!(icicle.sane());

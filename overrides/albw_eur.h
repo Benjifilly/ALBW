@@ -17,7 +17,7 @@
 #define ALBW_SCRATCH_WARP_SCENE    0x007AFD2Cu
 #define COOP_SOUND_SCRATCH         0x007AFF90u /* 8 bytes: { ALBW_SOUND_VTABLE, cstr_addr } */
 
-#define ALBW_HOOK_VERSION 15u
+#define ALBW_HOOK_VERSION 16u
 
 /* The co-op mailbox, in the padding after the game's data (data and BSS end
    at 0x007AFA44, the mapping at 0x007B0000), which FRESC fills with the
@@ -804,6 +804,9 @@ void albw_enemy_on_die(Context *ctx);
 #define IR_BLINK_RATE           0x68u
 #define IR_BLINK_LEN            0x6Cu
 #define IR_LEASE                0x70u
+/* Fire rod: spin, material scroll, fade. Local addresses only. */
+#define IR_FLAME_WRAPPERS       0x74u /* u32[3] */
+#define IR_FLAME_FRAMES         0x80u /* f32[3] */
 #define IR_MODEL                0x90u
 #define IR_BUILT_KEY            0x94u
 #define IR_BUILT_RES            0x98u
@@ -814,6 +817,8 @@ void albw_enemy_on_die(Context *ctx);
 #define IR_ACTUAL_MESHES        0xACu
 #define IR_TRIES                0xB0u
 #define IR_STATUS               0xB4u
+#define IR_FLAME_ANIMS          0xB8u /* u32[3] */
+#define IR_BUILT_FLAME          0xC4u /* u32[3] */
 
 #define ALBW_VTABLE_BOMB_S      0x006ED19Cu
 #define ALBW_FN_BOMB_EXPLODE    0x00188DF0u

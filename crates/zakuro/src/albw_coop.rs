@@ -274,6 +274,9 @@ impl AnimEvent {
 /// animations are.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Visual {
+    /// Root visibility is independent of the sword and shield mesh bits.
+    #[serde(skip)] // optional packet trailer, see Packet::encode
+    pub hidden: bool,
     pub sword: u32,
     pub sword_visible: bool,
     pub shield: u32,
@@ -574,12 +577,41 @@ pub struct Packet {
 
 impl Packet {
     pub fn encode(&self) -> Vec<u8> {
-        postcard::to_allocvec(self).unwrap_or_default()
+        let Ok(mut bytes) = postcard::to_allocvec(self) else { return Vec::new() };
+        // Keep the original postcard prefix byte-for-byte readable by v0.2.
+        // FX1 follows projectile order and never carries guest addresses.
+        let hidden = self.pose.and_then(|pose| pose.visual).is_some_and(|v| v.hidden);
+        if hidden || self.projectiles.iter().any(|p| p.flame.is_some()) {
+            bytes.extend_from_slice(b"FX1");
+            bytes.push(u8::from(hidden));
+            for p in &self.projectiles {
+                if p.kind == crate::albw_item::KIND_FIRE_PILLAR {
+                    let mut buf = [0; 13];
+                    let Ok(track) = postcard::to_slice(&p.flame, &mut buf) else { return Vec::new() };
+                    bytes.extend_from_slice(track);
+                }
+            }
+        }
+        bytes
     }
 
     /// a packet of this co-op for this game, none for anything else.
     pub fn decode(bytes: &[u8], program: u64) -> Option<Packet> {
-        let packet: Packet = postcard::from_bytes(bytes).ok()?;
+        let (mut packet, tail) = postcard::take_from_bytes::<Packet>(bytes).ok()?;
+        if let Some(fx) = tail.strip_prefix(b"FX1") {
+            let (hidden, mut rest) = postcard::take_from_bytes::<bool>(fx).ok()?;
+            if hidden {
+                packet.pose.as_mut()?.visual.as_mut()?.hidden = true;
+            }
+            for p in &mut packet.projectiles {
+                if p.kind == crate::albw_item::KIND_FIRE_PILLAR {
+                    (p.flame, rest) = postcard::take_from_bytes(rest).ok()?;
+                }
+            }
+            if !rest.is_empty() {
+                return None;
+            }
+        }
         (packet.protocol == PROTOCOL
             && packet.program == program
             && packet.anim_events.len() <= 32
@@ -834,6 +866,7 @@ fn read_visual(memory: &mut Memory, player: u32, model: u32) -> Option<(Visual, 
     let shield_mesh = read_u32(memory, model + 0xA8)?;
     let merged = link_merged(memory, player);
     let visual = Visual {
+        hidden: read_u8(memory, root + 0x30) == Some(0),
         sword: read_u32(memory, player + 0x434)?.min(4),
         sword_visible: mesh_visible(memory, root, sword_mesh).unwrap_or(true),
         shield,
@@ -3704,6 +3737,12 @@ fn write_held(memory: &mut Memory, slot: usize, player: u32, held: [Option<Held>
 
 /// hands a pose to the hook, the slot turned on last.
 fn write_slot(memory: &mut Memory, slot: usize, player: u32, pose: &Pose, colour: albw_dye::Look, phases: u32, anim_seq: [u32; 2], no_held: bool) {
+    if pose.visual.is_some_and(|v| v.hidden) {
+        // Hide the entire render slot, while keeping the peer in the room,
+        // its position and animation timeline intact.
+        clear_slot(memory, slot);
+        return;
+    }
     let base = slot_at(slot);
     let floats = |memory: &mut Memory, at: u32, values: &[f32]| values.iter().enumerate().all(|(i, &value)| write_f32(memory, at + i as u32 * 4, value));
     let mut ok = write_u32(memory, base + SLOT_COURSE, pose.course as u32)
@@ -4317,6 +4356,7 @@ mod tests {
             animations: [12, NO_ANIMATION],
             transitions: [4, 0],
             visual: Some(Visual {
+                hidden: false,
                 sword: 1,
                 sword_visible: false,
                 shield: 0,
@@ -4403,9 +4443,8 @@ mod tests {
         assert!(Packet::decode(&wild.encode(), albw_native::TITLE_ID).is_none());
     }
 
-    #[test]
-    fn packets_go_through_for_this_game_only() {
-        let packet = Packet {
+    fn pose_packet() -> Packet {
+        Packet {
             protocol: PROTOCOL,
             program: albw_native::TITLE_ID,
             sequence: 7,
@@ -4432,7 +4471,50 @@ mod tests {
             projectiles: Vec::new(),
             push_blocks: Vec::new(),
             boss_arena: None,
-        };
+        }
+    }
+
+    #[test]
+    fn visibility_and_flame_clocks_extend_legacy_packets_without_changing_their_prefix() {
+        use crate::albw_item::{FlamePhase, ProjectilePose, KIND_FIRE_PILLAR};
+        let mut packet = pose_packet();
+        let visual = packet.pose.as_mut().unwrap().visual.as_mut().unwrap();
+        visual.hidden = true;
+        packet.projectiles.push(ProjectilePose {
+            serial: 1, kind: KIND_FIRE_PILLAR, variant: 1, mesh_mask: 0, lean: 0.0,
+            matrix: visual.matrix, scale: visual.scale, blink: None, chain: Vec::new(),
+            flame: Some(FlamePhase { spin: 1.0, scroll: 60.0, fade: 24.0 }),
+        });
+        let bytes = packet.encode();
+        let legacy = postcard::to_allocvec(&packet).unwrap();
+        assert!(bytes.starts_with(&legacy));
+        let old_reader = postcard::from_bytes::<Packet>(&bytes).unwrap();
+        assert!(!old_reader.pose.unwrap().visual.unwrap().hidden);
+        assert!(old_reader.projectiles[0].flame.is_none());
+        assert_eq!(Packet::decode(&legacy, packet.program), Some(old_reader));
+        assert_eq!(Packet::decode(&bytes, packet.program), Some(packet.clone()));
+        assert!(Packet::decode(&bytes[..bytes.len() - 1], packet.program).is_none());
+        packet.projectiles[0].flame.as_mut().unwrap().spin = f32::NAN;
+        assert!(Packet::decode(&packet.encode(), packet.program).is_none());
+    }
+
+    #[test]
+    fn damage_blink_hides_and_restores_the_whole_slot() {
+        let mut memory = Memory::new(false, 64 * 1024 * 1024);
+        let block = memory.phys.allocate(MemoryRegion::Base, 0x2000).unwrap();
+        memory.map(0x007A_F000, block.addr, 0x2000, Permission::RW, MemoryState::Private);
+        let mut sample = pose(6.0, 0);
+        for hidden in [false, true, false] {
+            sample.visual.as_mut().unwrap().hidden = hidden;
+            write_slot(&mut memory, 0, 0, &sample, LinkColour::Red.look(), 3, [5, 7], false);
+            assert_eq!(read_u32(&mut memory, slot_at(0) + SLOT_ENABLED), Some(u32::from(!hidden)));
+            assert_eq!(read_u32(&mut memory, held_at(0, 0) + HELD_WANTED), Some(if hidden { 0 } else { 2 }));
+        }
+    }
+
+    #[test]
+    fn packets_go_through_for_this_game_only() {
+        let packet = pose_packet();
         let bytes = packet.encode();
         assert!(bytes.len() < 400, "a sample stays small, {} bytes", bytes.len());
         assert_eq!(Packet::decode(&bytes, albw_native::TITLE_ID), Some(packet.clone()));

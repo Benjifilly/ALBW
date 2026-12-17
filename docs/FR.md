@@ -49,6 +49,8 @@ Pour essayer seul, ouvre **ALBW.exe** deux fois. Crée un salon dans la premièr
 
 Ferme les fenêtres du jeu et copie les dossiers `user/`, `players/` et `states/` s’ils existent. La progression, les ennemis et certains changements de zone peuvent se désynchroniser.
 
+**Passage à la v0.2.1** — Chaque joueur doit mettre à jour ALBW, puis utiliser **Library → Recompile again** une fois sur son PC pour activer la rotation de la tornade de feu. La mise à jour automatique installe le client et les fichiers nécessaires. La compilation utilise ta propre copie du jeu.
+
 Si tu compiles depuis les sources, les mises à jour restent manuelles. Avec Git, exécute `git pull --ff-only` puis `.\run-albw.cmd`. Avec un ZIP, extrais la nouvelle version dans un autre dossier. Si les fichiers de `overrides/` ont changé, utilise **Library → Recompile again**. Assure-toi que chaque joueur a effectué la même mise à jour.
 
 Pour [signaler un problème](https://github.com/Benjifilly/ALBW/issues/new/choose), précise la version, la zone, le nombre de joueurs et les étapes pour reproduire le problème. Retire les chemins personnels et les adresses réseau des extraits de journal.
