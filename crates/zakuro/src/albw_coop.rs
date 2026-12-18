@@ -1679,6 +1679,8 @@ impl Coop {
                 ((pose.course, pose.stage) == here).then_some(crate::albw_enemy::RoomPeer {
                     sender_tag: tag,
                     pos: pose.position,
+                    // EUR upper-body clips: raise, guard (also while moving), block.
+                    guard_yaw: matches!(pose.animations[0], 19..=21).then_some(pose.yaw),
                     alive: peer.life == Life::Alive,
                     merged: pose.visual.is_some_and(|visual| visual.merged),
                 })

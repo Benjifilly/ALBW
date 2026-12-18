@@ -17,7 +17,7 @@
 #define ALBW_SCRATCH_WARP_SCENE    0x007AFD2Cu
 #define COOP_SOUND_SCRATCH         0x007AFF90u /* 8 bytes: { ALBW_SOUND_VTABLE, cstr_addr } */
 
-#define ALBW_HOOK_VERSION 16u
+#define ALBW_HOOK_VERSION 17u
 
 /* The co-op mailbox, in the padding after the game's data (data and BSS end
    at 0x007AFA44, the mapping at 0x007B0000), which FRESC fills with the

@@ -622,8 +622,22 @@ impl EnemyMotionBuffer {
 pub struct RoomPeer {
     pub sender_tag: u32,
     pub pos: [f32; 3],
+    pub guard_yaw: Option<u32>,
     pub alive: bool,
     pub merged: bool,
+}
+
+// Prefer native collision handling just before contact. Yaw zero faces +Z.
+// Keep a small height tolerance for slopes without reaching across floors.
+fn covers_with_shield(player: [f32; 3], yaw: u32, enemy: [f32; 3]) -> bool {
+    let dx = enemy[0] - player[0];
+    let dz = enemy[2] - player[2];
+    let horizontal = dx * dx + dz * dz;
+    if horizontal > 2.6 * 2.6 || (enemy[1] - player[1]).abs() > 1.35 {
+        return false;
+    }
+    let (sin, cos) = crate::albw_native::yaw_bin_to_degrees(yaw).to_radians().sin_cos();
+    dx * sin + dz * cos > 0.5 * horizontal.sqrt()
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1019,7 +1033,11 @@ impl Enemies {
                 self.queue_reconcile(memory, key, &actor, effective_hp, stuck_dead);
             }
 
-            let owner = self.update_owner(here, key, &actor, local_tag, local_alive.then_some(local_pos), peers);
+            // The shield collision and its recoil only exist on the defending
+            // machine. A follower would replace that recoil with a network pose.
+            // EUR actions: raising the shield, guarding, and absorbing a block.
+            let guard = (!dead && matches!(snap.action_state, 49 | 50 | 39)).then_some(snap.yaw_bin);
+            let owner = self.update_owner(here, key, &actor, local_tag, (local_alive && local_pos_ok).then_some(local_pos), guard, peers);
             let mut mode = if dead {
                 if !actor.is_boss && (silent_death || !actor.active || stuck_dead) {
                     ENM_MODE_KILL_SILENT
@@ -1593,6 +1611,7 @@ impl Enemies {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn update_owner(
         &mut self,
         room: (u8, u32),
@@ -1600,6 +1619,7 @@ impl Enemies {
         actor: &ScannedActor,
         local_tag: u32,
         local_pos: Option<[f32; 3]>,
+        guard_yaw: Option<u32>,
         peers: &[RoomPeer],
     ) -> u32 {
         let latest = self.motion.latest_info(room, &key, self.local_frame);
@@ -1665,6 +1685,32 @@ impl Enemies {
             && cands.len() > 1
             && (latest.is_some_and(|(ow, age, _)| ow == cur.owner_tag && age > OWNER_STALE_FRAMES)
                 || cur.missing_pose_frames >= OWNER_MISSING_POSE_FRAMES);
+
+        // Only the defender claims the handover. The existing owner epoch
+        // announces it to everyone else, even if a peer is running an older
+        // client. Do not bounce ownership between two raised shields.
+        if actor.active && !actor.is_boss && actor.hp > 0 && !stale_remote {
+            if let Some((pos, yaw)) = local_pos.zip(guard_yaw) {
+                let distance = dist_sq(&pos, &actor.pos).sqrt();
+                if distance <= best.2.sqrt() + 0.3 && covers_with_shield(pos, yaw, actor.pos) {
+                    let competing = peers.iter().any(|peer| {
+                        peer.alive && !peer.merged && peer.sender_tag != 0 && peer.sender_tag != local_tag
+                            && peer.guard_yaw.is_some_and(|angle| covers_with_shield(peer.pos, angle, actor.pos))
+                            && dist_sq(&peer.pos, &actor.pos).sqrt() <= distance + 0.3
+                            && (peer.sender_tag == cur.owner_tag || (cur.owner_tag != local_tag && peer.sender_tag < local_tag))
+                    });
+                    if !competing && cur.owner_tag != local_tag {
+                        cur.owner_tag = local_tag;
+                        cur.epoch = cur.epoch.wrapping_add(1).max(1);
+                        cur.challenger_tag = None;
+                        cur.challenger_frames = 0;
+                        cur.missing_pose_frames = 0;
+                        self.last_sent.remove(&key);
+                        return local_tag;
+                    }
+                }
+            }
+        }
 
         let switch_now = match cur_cand {
             None => true,
@@ -1928,6 +1974,57 @@ mod tests {
     }
 
     #[test]
+    fn shield_contact_checks_facing_reach_and_height_on_the_ramp() {
+        let player = [6.4, 3.0, 50.8];
+        let soldier = [6.55, 2.16, 52.61];
+        assert!(covers_with_shield(player, 0, soldier));
+        assert!(!covers_with_shield(player, 0x8000_0000, soldier));
+        assert!(!covers_with_shield(player, 0, [6.4, 0.0, 52.0]));
+        assert!(!covers_with_shield(player, 0, [6.4, 3.0, 55.0]));
+        assert!(covers_with_shield(player, 0x4000_0000, [8.0, 3.0, 50.8]));
+    }
+
+    #[test]
+    fn defender_takes_over_before_impact_and_keeps_native_recoil() {
+        let (mut memory, block) = enemy_memory();
+        let pos = [6.5, 2.25, 52.5];
+        let actor = 0x1400_5000;
+        put_enemy(&mut memory, 0x1404_0000, 1, actor, 526, 156, pos, 8, 8, 400.0);
+        assert!(write_u32(&mut memory, 0x006C_EBA4 + 0x4C, ENM_VTABLE_SIG_4C));
+        let mut enm = Enemies::default();
+        enm.attach(&mut memory, block, true);
+        let mut s = snap(0, 26, [6.5, 3.0, 50.8]);
+        enm.sync_room(&s);
+        let key = EnemyKey::Static { kind: 526, placement: 156, spawn: [6500, 2250, 52500] };
+        let old = EnemyPose { key, owner_epoch: 3, pos, yaw: 0, anim: 0, flags: POSE_ACTIVE };
+        enm.receive_poses(10, 100, 0, 26, &[old.clone()]);
+        let mut peer = RoomPeer { sender_tag: 10, pos: [6.6, 3.0, 50.7], guard_yaw: Some(0), alive: true, merged: false };
+        s.action_state = 50;
+        s.yaw_bin = 0;
+        let mode = |memory: &mut Memory| {
+            let buf = read_u32(memory, block + ENM_ACTIVE_SYNC_BUF).unwrap();
+            read_u32(memory, block + buf + ENM_SYNC_HDR + SE_MODE).unwrap()
+        };
+        // Both players guarding: keep the current owner.
+        enm.frame(&mut memory, &s, 20, true, false, &[peer], None);
+        assert_eq!(mode(&mut memory), ENM_MODE_FOLLOW);
+        peer.guard_yaw = None;
+        s.hook_beats += 1;
+        enm.frame(&mut memory, &s, 20, true, false, &[peer], None);
+        assert_eq!(mode(&mut memory), ENM_MODE_OWNER);
+        assert_eq!(enm.outgoing_poses()[0].owner_epoch, 4);
+        // A late pre-block packet must not undo the game's displacement.
+        enm.receive_poses(10, 101, 0, 26, &[old]);
+        s.action_state = 39;
+        s.hook_beats += 1;
+        assert!(write_f32(&mut memory, actor + OFF_ACTOR_POS_X + 8, 53.75));
+        enm.frame(&mut memory, &s, 20, true, false, &[peer], None);
+        assert_eq!(mode(&mut memory), ENM_MODE_OWNER);
+        assert_eq!(enm.outgoing_poses()[0].pos[2], 53.75);
+        assert_eq!(enm.outgoing_poses()[0].owner_epoch, 4);
+    }
+
+    #[test]
     fn ownership_prefers_active_hysteresis_and_failover() {
         let mut enm = Enemies::default();
         let key = EnemyKey::Static { kind: 526, placement: 2, spawn: [10000, 0, 10000] };
@@ -1947,30 +2044,30 @@ mod tests {
             max_hp: 8,
             anim: NO_ANIM,
         };
-        let p_far = RoomPeer { sender_tag: 20, pos: [24.0, 0.0, 10.0], alive: true, merged: false };
+        let p_far = RoomPeer { sender_tag: 20, pos: [24.0, 0.0, 10.0], guard_yaw: None, alive: true, merged: false };
         // Local is closer (2u) and active -> local (tag 10) owns
-        let owner = enm.update_owner((1, 1), key, &actor, 10, Some([12.0, 0.0, 10.0]), &[p_far]);
+        let owner = enm.update_owner((1, 1), key, &actor, 10, Some([12.0, 0.0, 10.0]), None, &[p_far]);
         assert_eq!(owner, 10);
 
         // Peer moves closer than margin (distance 4 vs local 6 -> diff 2 < HANDOVER_MARGIN 3) -> stays 10
-        let p_mid = RoomPeer { sender_tag: 20, pos: [14.0, 0.0, 10.0], alive: true, merged: false };
+        let p_mid = RoomPeer { sender_tag: 20, pos: [14.0, 0.0, 10.0], guard_yaw: None, alive: true, merged: false };
         for _ in 0..40 {
             enm.local_frame += 1;
-            assert_eq!(enm.update_owner((1, 1), key, &actor, 10, Some([16.0, 0.0, 10.0]), &[p_mid]), 10);
+            assert_eq!(enm.update_owner((1, 1), key, &actor, 10, Some([16.0, 0.0, 10.0]), None, &[p_mid]), 10);
         }
 
         // Peer clearly closer (> 3 units closer) held for 30 frames -> cleanly transfers to peer
-        let p_near = RoomPeer { sender_tag: 20, pos: [10.5, 0.0, 10.0], alive: true, merged: false };
+        let p_near = RoomPeer { sender_tag: 20, pos: [10.5, 0.0, 10.0], guard_yaw: None, alive: true, merged: false };
         for _ in 0..29 {
             enm.local_frame += 1;
-            assert_eq!(enm.update_owner((1, 1), key, &actor, 10, Some([18.0, 0.0, 10.0]), &[p_near]), 10);
+            assert_eq!(enm.update_owner((1, 1), key, &actor, 10, Some([18.0, 0.0, 10.0]), None, &[p_near]), 10);
         }
         enm.local_frame += 1;
-        assert_eq!(enm.update_owner((1, 1), key, &actor, 10, Some([18.0, 0.0, 10.0]), &[p_near]), 20);
+        assert_eq!(enm.update_owner((1, 1), key, &actor, 10, Some([18.0, 0.0, 10.0]), None, &[p_near]), 20);
 
         // Remote dies/spectates -> instant failover back to local
-        let p_dead = RoomPeer { sender_tag: 20, pos: [10.5, 0.0, 10.0], alive: false, merged: false };
-        assert_eq!(enm.update_owner((1, 1), key, &actor, 10, Some([18.0, 0.0, 10.0]), &[p_dead]), 10);
+        let p_dead = RoomPeer { sender_tag: 20, pos: [10.5, 0.0, 10.0], guard_yaw: None, alive: false, merged: false };
+        assert_eq!(enm.update_owner((1, 1), key, &actor, 10, Some([18.0, 0.0, 10.0]), None, &[p_dead]), 10);
     }
 
     #[test]
@@ -2035,7 +2132,7 @@ mod tests {
 
         let mut enm = Enemies::default();
         enm.attach(&mut memory, block, true);
-        let peer = RoomPeer { sender_tag: 20, pos: [50.0, 0.0, 50.0], alive: true, merged: false };
+        let peer = RoomPeer { sender_tag: 20, pos: [50.0, 0.0, 50.0], guard_yaw: None, alive: true, merged: false };
         let s = snap(9, 10, [6.0, 0.0, 5.0]);
         let ev0 = enm.frame(&mut memory, &s, 10, true, false, &[peer], None);
         assert!(ev0.is_empty());
@@ -2210,7 +2307,7 @@ mod tests {
 
         let mut enm = Enemies::default();
         enm.attach(&mut memory, block, true);
-        let peer_closer = RoomPeer { sender_tag: 20, pos: [11.0, 0.0, 10.0], alive: true, merged: false };
+        let peer_closer = RoomPeer { sender_tag: 20, pos: [11.0, 0.0, 10.0], guard_yaw: None, alive: true, merged: false };
         let s = snap(0, 10, [20.0, 0.0, 10.0]);
         assert!(enm.frame(&mut memory, &s, 10, true, false, &[peer_closer], None).is_empty());
 
@@ -2231,7 +2328,7 @@ mod tests {
         let mut enm = Enemies::default();
         enm.attach(&mut memory, block, true);
         let key = EnemyKey::Static { kind: 526, placement: 2, spawn: [10000, 0, 10000] };
-        let peer_in_other_subroom = RoomPeer { sender_tag: 20, pos: [11.0, 0.0, 10.0], alive: true, merged: false };
+        let peer_in_other_subroom = RoomPeer { sender_tag: 20, pos: [11.0, 0.0, 10.0], guard_yaw: None, alive: true, merged: false };
         let s = snap(9, 10, [18.0, 0.0, 10.0]);
 
         enm.receive_poses(20, 100, 9, 10, &[EnemyPose { key, owner_epoch: 1, pos: [10.0, 0.0, 10.0], yaw: 0, anim: 1, flags: 0 }]);
@@ -2258,7 +2355,7 @@ mod tests {
 
         let mut enm = Enemies::default();
         enm.attach(&mut memory, block, true);
-        let peer_closer = RoomPeer { sender_tag: 20, pos: [11.0, 0.0, 10.0], alive: true, merged: false };
+        let peer_closer = RoomPeer { sender_tag: 20, pos: [11.0, 0.0, 10.0], guard_yaw: None, alive: true, merged: false };
         let s = snap(0, 10, [19.0, 0.0, 10.0]);
 
         let mut emitted_on_takeover = false;
@@ -2357,8 +2454,8 @@ mod tests {
         hi.receive_poses(100, 10, 0, 26, &lo_poses);
         lo.receive_poses(200, 10, 0, 26, &hi_poses);
 
-        let peer_lo = RoomPeer { sender_tag: 100, pos: [12.0, 3.0, 50.5], alive: true, merged: false };
-        let peer_hi = RoomPeer { sender_tag: 200, pos: [12.0, 3.0, 50.5], alive: true, merged: false };
+        let peer_lo = RoomPeer { sender_tag: 100, pos: [12.0, 3.0, 50.5], guard_yaw: None, alive: true, merged: false };
+        let peer_hi = RoomPeer { sender_tag: 200, pos: [12.0, 3.0, 50.5], guard_yaw: None, alive: true, merged: false };
         let _ = hi.frame(&mut mem_hi, &s, 200, true, false, &[peer_lo], None);
         let _ = lo.frame(&mut mem_lo, &s, 100, true, false, &[peer_hi], None);
 
@@ -2388,7 +2485,7 @@ mod tests {
             26,
             &[EnemyPose { key, owner_epoch: 3, pos: [19.0, 0.0, 38.0], yaw: 0, anim: 1, flags: POSE_ACTIVE }],
         );
-        let peer_hi = RoomPeer { sender_tag: 200, pos: [12.0, 3.0, 50.5], alive: true, merged: false };
+        let peer_hi = RoomPeer { sender_tag: 200, pos: [12.0, 3.0, 50.5], guard_yaw: None, alive: true, merged: false };
         let _ = enm.frame(&mut memory, &s, 100, true, false, &[peer_hi], None);
         assert_eq!(enm.owners.get(&key).map(|o| (o.owner_tag, o.epoch)), Some((200, 3)));
     }

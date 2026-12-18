@@ -568,7 +568,14 @@ void albw_item_frame(Context *ctx, uint32_t player, uint32_t ret) {
         }
         mem_write32(ctx, model + 0x164u, mem_read32(ctx, model + 0x164u) | 0x40000000u);
         uint32_t lean_bits = mem_read32(ctx, row + IR_LEAN);
-        mem_write32(ctx, model + 0x134u, lean_bits || mem_read32(ctx, row + IR_FLAME_ANIMS) ? lean_bits : 0x3F800000u);
+        /* GrassLight/LawnLight and their dark variants are carried with
+           zero lean. Preserve that value through the throw as well. */
+        uint32_t family = key & 0xFFFFFF00u;
+        int grass = family == 0x20003900u || family == 0x20003A00u;
+        if (!lean_bits && !grass && !mem_read32(ctx, row + IR_FLAME_ANIMS)) {
+            lean_bits = 0x3F800000u;
+        }
+        mem_write32(ctx, model + 0x134u, lean_bits);
 
         /* Sample all tracks before calculating the model. Never advance on the
            receiver's clock: a delayed packet must still match its transform. */
