@@ -127,7 +127,7 @@ pub fn can_download() -> bool {
 pub fn download(tools: &Path, progress: &dyn Fn(f32), cancel: &AtomicBool) -> Result<Compiler, String> {
     let archive = archive().ok_or("ALBW has no compiler to download for this system")?;
     let fetcher = Fetcher::find().ok_or("ALBW downloads with curl or wget, and this computer has neither")?;
-    std::fs::create_dir_all(tools).map_err(|error| format!("could not create {}, {error}", tools.display()))?;
+    std::fs::create_dir_all(tools).map_err(|error| crate::i18n::tf("Cannot create {} ({})", &[&tools.display(), &error]))?;
     let partial = tools.join(format!("{}.part", archive.name));
     let mut sources = mirrors(fetcher);
     sources.push(format!("https://ziglang.org/download/{VERSION}"));
@@ -155,7 +155,7 @@ pub fn download(tools: &Path, progress: &dyn Fn(f32), cancel: &AtomicBool) -> Re
     if cancel.load(Ordering::Relaxed) {
         return Err("cancelled".to_owned());
     }
-    Err(format!("could not download Zig, from ziglang.org or any of its mirrors, the last said {last}"))
+    Err(crate::i18n::tf("Zig download failed ({})", &[&crate::i18n::tr(&last)]))
 }
 
 /// the mirrors the Zig project lists, in a random order, none when the list
@@ -190,7 +190,7 @@ fn fetch(fetcher: Fetcher, url: &str, path: &Path, size: u64, progress: &dyn Fn(
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|error| format!("{} could not start, {error}", fetcher.program()))?;
+        .map_err(|error| crate::i18n::tf("Cannot open {} ({})", &[&fetcher.program(), &error]))?;
     loop {
         if cancel.load(Ordering::Relaxed) {
             let _ = child.kill();
@@ -221,13 +221,13 @@ fn verify(path: &Path, archive: &Archive) -> Result<(), String> {
     let mut file = std::fs::File::open(path).map_err(|error| error.to_string())?;
     let size = file.metadata().map_err(|error| error.to_string())?.len();
     if size != archive.size {
-        return Err(format!("{size} bytes arrived, not {}", archive.size));
+        return Err(crate::i18n::tf("{} bytes arrived, expected {}", &[&size, &archive.size]));
     }
     let mut hasher = Sha256::new();
     std::io::copy(&mut file, &mut hasher).map_err(|error| error.to_string())?;
     let hash: String = hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect();
     if hash != archive.sha256 {
-        return Err(format!("its SHA-256 is {hash}, not the one ALBW knows"));
+        return Err(crate::i18n::tf("SHA-256 mismatch ({})", &[&hash]));
     }
     Ok(())
 }
@@ -246,7 +246,7 @@ fn unpack(archive: &Path, tools: &Path) -> Result<(), String> {
         .arg("-C")
         .arg(&staging)
         .status()
-        .map_err(|error| format!("tar could not start, {error}"))?;
+        .map_err(|error| crate::i18n::tf("Cannot open {} ({})", &[&"tar", &error]))?;
     if !status.success() {
         let _ = std::fs::remove_dir_all(&staging);
         return Err("tar could not unpack it".to_owned());

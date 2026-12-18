@@ -991,6 +991,8 @@ pub struct Settings {
     pub solo_tunic: bool,
     #[serde(default = "default_true")]
     pub auto_updates: bool,
+    #[serde(default, deserialize_with = "or_default")]
+    pub ui_language: crate::i18n::UiLanguage,
     #[serde(default)]
     pub auto_join_boss: bool,
     #[serde(default = "default_true")]
@@ -1058,6 +1060,7 @@ impl Default for Settings {
             link_colour: LinkColour::Green,
             solo_tunic: true,
             auto_updates: true,
+            ui_language: crate::i18n::UiLanguage::Auto,
             auto_join_boss: false,
             show_nametags: true,
             nametag_size: NametagSize::Medium,

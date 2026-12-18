@@ -14,7 +14,7 @@ ALBW permet de jouer à **A Link Between Worlds** à deux ou trois sur PC. Chaqu
 
 [Télécharge ALBW pour Windows x64](https://github.com/Benjifilly/ALBW/releases/latest/download/ALBW-Windows-x64.zip). Extrais tout le ZIP dans un dossier dédié, ouvre **ALBW.exe** et passe au [premier lancement](#premier-lancement). Garde le fichier `ALBW.portable` et le dossier `overrides/` à côté du programme.
 
-La version portable vérifie les versions stables de GitHub au démarrage. Si une version plus récente est disponible, elle est téléchargée puis vérifiée. Ferme toutes les fenêtres du jeu pour l’installer, puis relance ALBW. Tu peux couper cette fonction dans **Settings → General → Automatic updates**. En cas d’échec, consulte `albw-update.log` et le [guide de récupération](RELEASES.md).
+La version portable vérifie les versions stables de GitHub au démarrage. Si une version plus récente est disponible, elle est téléchargée puis vérifiée. Ferme toutes les fenêtres du jeu pour l’installer, puis relance ALBW. Tu peux couper cette fonction dans **Paramètres → Général → Mises à jour automatiques**. En cas d’échec, consulte `albw-update.log` et le [guide de récupération](RELEASES.md).
 
 ## Compiler le client depuis les sources
 
@@ -33,32 +33,34 @@ Le premier lancement construit le client. Cette étape peut prendre plusieurs mi
 
 ## Premier lancement
 
-1. Clique sur **Play** et indique le dossier contenant le jeu.
-2. Clique sur **Recompile** sous Play. ALBW génère sur ton PC le code qui relie le jeu à la coop. Si aucun compilateur C n’est détecté, tu peux accepter le téléchargement de Zig ou installer MinGW-w64 GCC.
-3. Attends que **Native PC Port** s’affiche. Tu peux alors lancer le jeu.
+Depuis la [version 0.2.5](../CHANGELOG.md), le client suit la langue du système. Pour choisir le français, ouvre **Settings → General → Interface language** et sélectionne **Français**. Le réglage **Paramètres → Général → Langue de la console** détermine séparément la langue du jeu au prochain démarrage.
+
+1. Clique sur **Jouer** et indique le dossier contenant le jeu.
+2. Clique sur **Recompiler** sous Jouer. ALBW génère sur ton PC le code qui relie le jeu à la coop. Si aucun compilateur C n’est détecté, tu peux accepter le téléchargement de Zig ou installer MinGW-w64 GCC.
+3. Attends que **Version PC native** s’affiche. Tu peux alors lancer le jeu.
 
 ## Jouer à plusieurs
 
-L’hôte ouvre **Multiplayer → Host a room → Open room**. Les invités choisissent **Join** dans la liste. Si le salon reste invisible, l’hôte copie l’adresse **This network** et les invités la collent dans **Join by address**. Lancez le jeu avec la même version du client, puis retrouvez-vous dans la même zone.
+L’hôte ouvre **Multijoueur → Créer un salon → Ouvrir le salon**. Les invités choisissent **Rejoindre** dans la liste. Si le salon reste invisible, l’hôte copie l’adresse **Réseau local** et les invités la collent dans **Rejoindre par adresse**. Lancez le jeu avec la même version du client, puis retrouvez-vous dans la même zone.
 
 Pour essayer seul, ouvre **ALBW.exe** deux fois. Crée un salon dans la première fenêtre et rejoins `127.0.0.1:24873` dans la seconde si tu as gardé le port par défaut.
 
-**F1** ouvre le menu. Le personnage et le décor se mettent à jour derrière le volet quand tu changes de tenue ou que tu actives ou désactives un pack. La partie reste en pause. **Tunics** sépare la tenue de la teinture. **Original** rétablit sa couleur initiale. **Settings → Link** permet de régler les pseudos et les portraits hors écran.
+**F1** ouvre le menu. Le personnage et le décor se mettent à jour derrière le volet quand tu changes de tenue ou que tu actives ou désactives un pack. La partie reste en pause. **Tuniques** sépare la tenue de la teinture. **D’origine** rétablit sa couleur initiale. **Paramètres → Link** permet de régler les pseudos et les portraits hors écran.
 
 ### Revenir après une chute
 
-Si un autre joueur est encore debout, choisis **Continuer** après ta défaite. L’œil indique qui tu regardes. Utilise **L** et **R** pour changer de point de vue quand deux compagnons sont disponibles.
+Si un autre joueur est encore debout, choisis **Regarder** après ta défaite. Le bouton du jeu affiche **Regarder** en français et **Spectate** en anglais. Dans les autres langues du jeu, il conserve son libellé d’origine. Le nom du joueur que tu regardes apparaît en jaune au-dessus des cœurs. Utilise **L** et **R** pour changer de point de vue quand deux compagnons sont disponibles.
 
-Quand tu vois un cœur brisé, attends que ton compagnon passe en spectateur, puis active une **girouette**. Un cœur vert confirme son retour.
+Si un message annonce la chute de ton compagnon, attends qu’il passe en spectateur, puis active une **girouette**. Son retour est annoncé au même endroit.
 
 ## Sauvegardes et mise à jour
 
 Ferme les fenêtres du jeu et copie les dossiers `user/`, `players/` et `states/` s’ils existent. La progression, les ennemis et certains changements de zone peuvent se désynchroniser.
 
-**À partir de la v0.2.2**, si les mises à jour automatiques sont activées, la première fenêtre de la version portable vérifie les fichiers de la coop. Avec une seule copie EUR détectée et déjà compilée en mode natif, ALBW lance la mise à jour nécessaire en arrière-plan. Attends la fin de la barre de progression avant de rejoindre un salon. Le nombre indiqué par **reused** correspond aux fichiers déjà compilés qui servent à nouveau.
+**À partir de la v0.2.2**, si les mises à jour automatiques sont activées, la première fenêtre de la version portable vérifie les fichiers de la coop. Avec une seule copie EUR détectée et déjà compilée en mode natif, ALBW lance la mise à jour nécessaire en arrière-plan. Attends la fin de la barre de progression avant de rejoindre un salon. Le nombre indiqué par **en cache** correspond aux fichiers déjà compilés qui servent à nouveau.
 
-Une mise à jour de l’interface seule ne demande aucune compilation. Conserve le cache local dans `%LOCALAPPDATA%\3dsrecomp`. Un changement de compilateur, de code du jeu ou une suppression du cache peut imposer une compilation complète. En cas d’échec ou si tu as plusieurs copies du jeu, sélectionne la bonne copie dans **Library → Recompile again**.
+Une mise à jour de l’interface seule ne demande aucune compilation. Conserve le cache local dans `%LOCALAPPDATA%\3dsrecomp`. Un changement de compilateur, de code du jeu ou une suppression du cache peut imposer une compilation complète. En cas d’échec ou si tu as plusieurs copies du jeu, sélectionne la bonne copie dans **Bibliothèque → Recompiler à nouveau**.
 
-Si tu compiles depuis les sources, les mises à jour restent manuelles. Avec Git, exécute `git pull --ff-only` puis `.\run-albw.cmd`. Avec un ZIP, extrais la nouvelle version dans un autre dossier. Si les fichiers de `overrides/` ont changé, utilise **Library → Recompile again**. Assure-toi que chaque joueur a effectué la même mise à jour.
+Si tu compiles depuis les sources, les mises à jour restent manuelles. Avec Git, exécute `git pull --ff-only` puis `.\run-albw.cmd`. Avec un ZIP, extrais la nouvelle version dans un autre dossier. Si les fichiers de `overrides/` ont changé, utilise **Bibliothèque → Recompiler à nouveau**. Assure-toi que chaque joueur a effectué la même mise à jour.
 
 Pour [signaler un problème](https://github.com/Benjifilly/ALBW/issues/new/choose), précise la version, la zone, le nombre de joueurs et les étapes pour reproduire le problème. Retire les chemins personnels et les adresses réseau des extraits de journal.

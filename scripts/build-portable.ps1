@@ -11,6 +11,11 @@ try {
     if ($LASTEXITCODE) { throw 'Release build failed' }
     python scripts/package-windows.py
     if ($LASTEXITCODE) { throw 'Packaging failed' }
+    $archive = Join-Path $PWD 'dist/ALBW-Windows-x64.zip'
+    $expected = ((Get-Content -LiteralPath "$archive.sha256" -Raw) -split '\s+')[0]
+    if ($expected -ne (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash) {
+        throw 'Portable package checksum mismatch'
+    }
 } finally {
     Pop-Location
 }

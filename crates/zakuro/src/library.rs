@@ -303,6 +303,18 @@ fn read_game(path: &Path, data_dir: Option<&Path>) -> Game {
 }
 
 /// what the library says about a file it can't play.
+/// The library is scanned in the background. Localize only when drawn,
+/// so switching languages also updates cards already in memory.
+pub fn problem_text(problem: &str) -> String {
+    if let Some(error) = problem.strip_prefix("Can't be read, ") {
+        crate::i18n::tf("Cannot read game ({})", &[&error])
+    } else if problem.ends_with(" ALBW couldn't read, it goes in the folder next to its game") {
+        crate::i18n::tr("Keep updates and DLC beside the game.").into_owned()
+    } else {
+        crate::i18n::tr(problem).into_owned()
+    }
+}
+
 fn problem(error: &zakuro_fs::FsError) -> String {
     use zakuro_fs::FsError;
     match error {

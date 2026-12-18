@@ -1,5 +1,6 @@
 //! ALBW's title screen, the menu over a running game, and the windows both of them open.
 
+use crate::i18n::{tf, tr};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver};
@@ -141,6 +142,20 @@ impl SettingsTab {
     }
 
     /// What the page is about, shown while no row is pointed at.
+    fn search_labels(self) -> &'static [&'static str] {
+        match self {
+            Self::General => &["Games folder", "Console language", "Interface language", "Emulation", "Code path", "Graphics API", "Saves", "Import Azahar save", "Open save folder", "Data location", "Updates", "Automatic updates", "GitHub", "Title screen", "Backdrop", "Backdrop opacity"],
+            Self::Video => &["Rendering", "Internal resolution", "Hardware rasterizer", "HD texture packs", "Pacing", "Frame rate", "VSync", "Frame interpolation", "Image", "Upscale filter", "Integer scaling", "Top screen aspect", "Rotation", "Stereoscopic 3D", "3D mode", "3D depth"],
+            Self::Layout => &["Arrangement", "Screen layout", "Presets", "Top screen", "Show top screen", "Top size", "Top across", "Top down", "Bottom screen", "Show bottom screen", "Bottom size", "Bottom across", "Bottom down", "Reset custom layout", "Window", "Window size", "Fullscreen"],
+            Self::Input => &["Speed up", "Speed", "Button", "Speed-up button", "Keyboard key", "Speed-up key", "Controller button", "DualSense", "Touchpad", "Show where the finger aims", "Background input", "Controller buttons", "Reset controller buttons", "Keyboard keys", "Reset keyboard keys"],
+            Self::Audio => &["Sound", "Volume", "Mute", "Sensors", "Microphone", "Camera", "Camera picture"],
+            Self::Gameplay => &["A Link Between Worlds", "Open ALBW Essentials", "ALBW Essentials", "Floating Essentials panel", "Essentials at start", "Overlay", "FPS counter", "Save states", "Slot", "Save state slot"],
+            Self::Link => &["Solo & Identity", "Apply tunic colour in solo", "Nickname", "Companions & HUD", "Companion nametags", "Nametag size", "Off-screen pointers", "Companion bomb damage", "Auto-join boss arenas"],
+            Self::Cheats => &["Cheats", "Open cheats folder", "Cheats folder", "Manage cheats", "Reload cheats", "Add a code"],
+            Self::Tools => &["Mods", "Mods & texture packs", "Settings file", "Export settings", "Import settings", "Reset all settings", "Help", "Multiplayer rooms", "Co-op debug window", "Copy report info"],
+        }
+    }
+
     fn summary(self) -> &'static str {
         match self {
             SettingsTab::General => "Where your games live, how their code runs and where their saves are kept. The code path and graphics API apply the next time a game starts.",
@@ -213,10 +228,10 @@ fn paint_boss_banner(ctx: &egui::Context, banner: &BossBanner, top: f32, actions
             fading_line(painter, rect.bottom() - 1.0, rect.left(), rect.right(), fade, theme::OCHRE_LINE);
 
             let cx = rect.center().x;
-            let label_text = format!("BOSS BATTLE  ·  {}", banner.course_name.to_uppercase());
+            let label_text = tf("BOSS BATTLE  ·  {}", &[&banner.course_name.to_uppercase()]);
             let label = theme::spaced(painter, &label_text, theme::semibold(10.0), theme::OCHRE, 2.0);
-            let title_text = format!("{} is fighting {}", banner.peer_name, banner.boss_name);
-            let title = painter.layout_no_wrap(title_text, theme::display(19.0), theme::TEXT);
+            let title_text = tf("{} is fighting {}", &[&banner.peer_name, &banner.boss_name]);
+            let title = theme::fit(painter, title_text, theme::display(19.0), theme::TEXT, rect.width() - 24.0);
 
             let mut y = rect.top() + 9.0;
             painter.galley(pos2(cx - label.size().x / 2.0, y), label.clone(), theme::OCHRE);
@@ -225,8 +240,10 @@ fn paint_boss_banner(ctx: &egui::Context, banner: &BossBanner, top: f32, actions
             y += title.size().y + 7.0;
 
             let btn_rect = Rect::from_min_max(pos2(rect.left() + 16.0, y), pos2(rect.right() - 16.0, rect.bottom() - 8.0));
+            let total_w = ["Join Battle  F7", "Dismiss"].iter().map(|key| {
+                painter.layout_no_wrap(tr(key).into_owned(), theme::semibold(12.5), theme::TEXT).size().x
+            }).sum::<f32>() + 52.0;
             let mut row = ui.new_child(UiBuilder::new().max_rect(btn_rect).layout(Layout::left_to_right(Align::Center)));
-            let total_w = 216.0;
             let lead = ((btn_rect.width() - total_w) * 0.5).max(0.0);
             if lead > 0.0 {
                 row.add_space(lead);
@@ -502,7 +519,7 @@ impl Background {
 }
 
 fn decode(path: &Path) -> Result<egui::ColorImage, String> {
-    let image = image::open(path).map_err(|error| format!("could not open {}, {error}", path.display()))?;
+    let image = image::open(path).map_err(|error| tf("Cannot open {} ({})", &[&path.display(), &error]))?;
     let image = if image.width().max(image.height()) > BACKGROUND_SIDE {
         image.resize(BACKGROUND_SIDE, BACKGROUND_SIDE, image::imageops::FilterType::Triangle)
     } else {
@@ -569,7 +586,7 @@ fn options<T: Copy>(all: &[T], name: impl Fn(T) -> &'static str) -> Vec<(T, &'st
 }
 
 fn debug_row(ui: &mut Ui, label: &str, value: &str, color: Color32) {
-    ui.label(RichText::new(label).font(theme::regular(12.0)).color(theme::TEXT_DIM));
+    ui.label(RichText::new(tr(label).as_ref()).font(theme::regular(12.0)).color(theme::TEXT_DIM));
     ui.label(RichText::new(value).font(theme::mono(11.5)).color(color));
     ui.end_row();
 }
@@ -597,14 +614,14 @@ fn debug_toggle_tile(ui: &mut Ui, width: f32, label: &str, hint: &str, value: &m
     painter.rect(rect, CornerRadius::same(theme::RADIUS), fill, stroke, StrokeKind::Inside);
 
     let text_color = if *value || hot { theme::TEXT } else { Color32::from_rgb(214, 205, 190) };
-    let galley = painter.layout_no_wrap(label.to_owned(), theme::regular(12.5), text_color);
+    let galley = painter.layout_no_wrap(tr(label).into_owned(), theme::regular(12.5), text_color);
     painter.galley(pos2(rect.left() + 10.0, rect.center().y - galley.size().y / 2.0), galley, text_color);
 
     let t = ui.ctx().animate_bool_with_time(response.id, *value, 0.15);
     let switch = Rect::from_min_size(pos2(rect.right() - 40.0, rect.center().y - 8.5), vec2(30.0, 17.0));
     theme::paint_switch(painter, switch, t);
 
-    response.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(hint)
+    response.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(tr(hint).as_ref())
 }
 
 fn magic_label(word: u32) -> String {
@@ -617,14 +634,14 @@ fn magic_label(word: u32) -> String {
 }
 
 fn held_status_label(status: u16) -> &'static str {
-    match status {
+    crate::i18n::lookup(crate::i18n::current(), match status {
         0 => "none",
         1 => "drawn",
         2 => "hidden",
         3 => "unloaded",
         5..=7 => "build fail",
         _ => "other",
-    }
+    })
 }
 
 impl Menus {
@@ -774,7 +791,7 @@ impl Menus {
             let subtitle = if primary.is_some_and(|game| game.program_id == ALBW_EUR_PROGRAM_ID) { "A Link Between Worlds" } else { theme::APP_TAGLINE };
             let subtitle_size = (21.0 * unit).max(15.0);
             let line_y = item_top - subtitle_size * 1.52;
-            let subtitle = painter.layout_no_wrap(subtitle.to_owned(), theme::display_italic(subtitle_size), theme::TEXT);
+            let subtitle = painter.layout_no_wrap(tr(subtitle).into_owned(), theme::display_italic(subtitle_size), theme::TEXT);
             let side = subtitle.size().x * 0.5 + 13.0;
             let ink = pos2(cx - subtitle.size().x * 0.5, line_y - subtitle.size().y * 0.5 + theme::serif_nudge(subtitle_size));
             painter.galley_with_override_text_color(ink + vec2(0.0, 1.5), subtitle.clone(), theme::INK);
@@ -838,8 +855,9 @@ impl Menus {
                 royal::button(&painter, plaque, if active { Tone::Primary } else { Tone::Secondary }, active, response.is_pointer_button_down_on());
                 let color = if active { theme::INK } else { theme::TEXT };
                 let size = if utility { (15.5 * unit).max(12.0) } else { (22.0 * unit).max(16.0) };
-                let text = badge.map_or_else(|| label.to_string(), |n| format!("{label}  {n}"));
-                let galley = painter.layout_no_wrap(text, theme::semibold(size), color);
+                let label = tr(label);
+            let text = badge.map_or_else(|| label.to_string(), |n| format!("{label}  {n}"));
+                let galley = theme::fit(&painter, text, theme::semibold(size), color, rect.width() - 12.0 - if utility { 0.0 } else { size * 1.55 });
                 let icon = if utility { 0.0 } else { size * 1.55 };
                 let origin = rect.center() - (galley.size() + vec2(icon, 0.0)) / 2.0;
                 let at = pos2(origin.x + size * 0.52, rect.center().y);
@@ -864,7 +882,7 @@ impl Menus {
                 match chosen {
                     0 => match primary {
                         Some(game) => match &game.problem {
-                            Some(problem) => self.message = Some(problem.clone()),
+                            Some(problem) => self.message = Some(crate::library::problem_text(problem)),
                             None => actions.push(Action::Play(game.path.clone())),
                         },
                         None if settings.games.is_none() => actions.push(Action::ChooseFolder),
@@ -891,14 +909,14 @@ impl Menus {
                 } else if let Some(game) = primary {
                     let region = if game.program_id == ALBW_EUR_PROGRAM_ID { "Nintendo 3DS  ·  EUR" } else { "Nintendo 3DS" };
                     match (&game.problem, game.recompiled) {
-                        (Some(_), _) => ("Game can't start".to_owned(), theme::BAD, format!("{region}  ·  see Library")),
+                        (Some(_), _) => ("Game can't start".to_owned(), theme::BAD, format!("{region}  ·  {}", tr("See Library"))),
                         (None, true) => ("Ready".to_owned(), theme::GOOD, format!("{region}  ·  {:016X}", game.program_id)),
                         (None, false) => ("Ready  ·  not recompiled".to_owned(), theme::OCHRE, format!("{region}  ·  {:016X}", game.program_id)),
                     }
                 } else if settings.games.is_none() {
-                    ("No games folder".to_owned(), theme::OCHRE, "Press Play to choose one".to_owned())
+                    (tr("No games folder").into_owned(), theme::OCHRE, tr("Press Play to choose one").into_owned())
                 } else {
-                    ("No games found".to_owned(), theme::OCHRE, "Decrypted .3ds, .cci or .cia files are needed".to_owned())
+                    (tr("No games found").into_owned(), theme::OCHRE, tr("Decrypted .3ds, .cci or .cia files are needed").into_owned())
                 };
                 let mut left = ui.new_child(UiBuilder::new().max_rect(footer).layout(Layout::top_down(Align::Min)));
                 left.spacing_mut().item_spacing.y = 3.0;
@@ -944,7 +962,7 @@ impl Menus {
             return;
         }
         if !waiting.is_empty() {
-            ui.label(dim(format!("{} waiting to recompile", waiting.len())));
+            ui.label(dim(tf("{} waiting to recompile", &[&waiting.len()])));
             if theme::button_sized(ui, "Cancel", Tone::Quiet, 22.0).clicked() {
                 actions.push(Action::CancelWaiting);
             }
@@ -955,34 +973,42 @@ impl Menus {
                 let name = if game.program_id == ALBW_EUR_PROGRAM_ID { "A Link Between Worlds".to_owned() } else { game.name.clone() };
                 let mode = match (game.recompiled, settings.recompiled) {
                     (true, true) if game.outdated => "native, out of date",
-                    (true, true) => "native",
-                    (_, false) => "interpreter",
+                    (true, true) => "Native",
+                    (_, false) => "Interpreter",
                     (false, true) => "interpreter until recompiled",
                 };
+                let mode = tr(mode);
                 if game.recompiled && !game.outdated {
                     let caption = if game.program_id == ALBW_EUR_PROGRAM_ID {
-                        if settings.recompiled { "Native PC Port".to_owned() } else { "Interpreter".to_owned() }
+                        if settings.recompiled { tr("Native PC Port").into_owned() } else { tr("Interpreter").into_owned() }
                     } else {
                         format!("{name}  ·  {mode}")
                     };
-                    let at = ui.max_rect().center();
-                    ui.painter().text(at + vec2(0.0, 1.0), Align2::CENTER_CENTER, &caption, theme::semibold(13.0), theme::INK);
-                    ui.painter().text(at, Align2::CENTER_CENTER, caption, theme::semibold(13.0), theme::TEXT);
+                    let caption = theme::fit(ui.painter(), caption, theme::semibold(13.0), theme::TEXT, ui.max_rect().width());
+                    let at = ui.max_rect().center() - caption.size() * 0.5;
+                    ui.painter().galley_with_override_text_color(at + vec2(0.0, 1.0), caption.clone(), theme::INK);
+                    ui.painter().galley(at, caption, theme::TEXT);
                 } else {
-                    ui.label(dim(format!("{name}  ·  {mode}")));
+                    let button = ui.painter().layout_no_wrap(tr("Recompile").into_owned(), theme::semibold(12.5), theme::TEXT);
+                    let space = (ui.available_width() - button.size().x - 32.0).max(1.0);
+                    let full = format!("{name}  ·  {mode}");
+                    let galley = theme::fit(ui.painter(), full.clone(), theme::regular(12.5), theme::TEXT_DIM, space);
+                    let (rect, response) = ui.allocate_exact_size(galley.size(), Sense::hover());
+                    ui.painter().galley(rect.min, galley, theme::TEXT_DIM);
+                    response.on_hover_text(full);
                 }
                 if (!game.recompiled || game.outdated) && theme::button_sized(ui, "Recompile", Tone::Quiet, 22.0).clicked() {
                     actions.push(Action::Recompile(vec![game.wanted()]));
                 }
             }
             Some(_) => {
-                ui.label(dim("Open the library to see why it can't start".to_owned()));
+                ui.label(dim(tr("Open the library to see why it can't start").into_owned()));
             }
             None if settings.games.is_none() => {
-                ui.label(dim("Choose the folder with your game".to_owned()));
+                ui.label(dim(tr("Choose the folder with your game").into_owned()));
             }
             None => {
-                ui.label(dim("No game in the folder yet".to_owned()));
+                ui.label(dim(tr("No game in the folder yet").into_owned()));
             }
         }
     }
@@ -992,18 +1018,18 @@ impl Menus {
         let height = (154.0 + library.games.len().clamp(1, 4) as f32 * 112.0).min(600.0);
         let popup = theme::modal(ctx, "library_drawer_modal", vec2(860.0, height), 0.0, |ui| {
             let mut tab = 0u8;
-            let count = format!("{} {}", library.games.len(), if library.games.len() == 1 { "game" } else { "games" });
+            let count = tf("Games: {}", &[&library.games.len()]);
             closed = theme::tab_bar(ui, &[(0u8, "Library")], &mut tab, |ui| {
                 theme::chip(ui, &count, theme::TEXT_DIM);
             });
             egui::Frame::new().inner_margin(Margin { left: 18, right: 18, top: 14, bottom: 14 }).show(ui, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
-                    let folder = settings.games.as_ref().map(|f| f.display().to_string()).unwrap_or_else(|| "No folder chosen".to_owned());
-                    ui.add(egui::TextEdit::singleline(&mut self.library_search).hint_text(RichText::new("Search games").color(theme::TEXT_FAINT)).desired_width(200.0).margin(Margin::symmetric(10, 6)));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let folder = settings.games.as_ref().map(|f| f.display().to_string()).unwrap_or_else(|| tr("No folder chosen").into_owned());
+                    ui.add(egui::TextEdit::singleline(&mut self.library_search).hint_text(RichText::new(tr("Search games").as_ref()).color(theme::TEXT_FAINT)).desired_width((ui.available_width() * 0.25).min(200.0)).margin(Margin::symmetric(10, 6)));
+                    ui.with_layout(Layout::right_to_left(Align::Center).with_main_wrap(true), |ui| {
                         let outdated = idle(library.games.iter().filter(|game| game.outdated).map(Game::wanted), jobs, waiting);
-                        if !outdated.is_empty() && theme::button(ui, &format!("Recompile outdated ({})", outdated.len()), Tone::Secondary).clicked() {
+                        if !outdated.is_empty() && theme::button(ui, &tf("Recompile outdated ({})", &[&outdated.len()]), Tone::Secondary).clicked() {
                             actions.push(Action::Recompile(outdated));
                         }
                         if ui.add_enabled_ui(settings.games.is_some(), |ui| theme::button(ui, "Rescan", Tone::Secondary)).inner.clicked() {
@@ -1020,16 +1046,16 @@ impl Menus {
                     if library.games.is_empty() {
                         ui.add_space(30.0);
                         ui.vertical_centered(|ui| {
-                            ui.label(RichText::new("No games here yet").font(theme::semibold(15.0)).color(theme::TEXT));
-                            ui.label(RichText::new("Put a decrypted .3ds, .cci, .cxi or .cia of your own cartridge in the folder, then rescan.").color(theme::TEXT_DIM));
+                            ui.label(RichText::new(tr("No games here yet").as_ref()).font(theme::semibold(15.0)).color(theme::TEXT));
+                            ui.label(RichText::new(tr("Put a decrypted .3ds, .cci, .cxi or .cia of your own cartridge in the folder, then rescan.").as_ref()).color(theme::TEXT_DIM));
                         });
                         return;
                     }
-                    let query = self.library_search.trim().to_ascii_lowercase();
+                    let query = self.library_search.trim().to_lowercase();
                     for game in &library.games {
                         if !query.is_empty() {
                             let id = format!("{:016x}", game.program_id);
-                            if !game.name.to_ascii_lowercase().contains(&query) && !game.publisher.to_ascii_lowercase().contains(&query) && !id.contains(&query) {
+                            if !game.name.to_lowercase().contains(&query) && !game.publisher.to_lowercase().contains(&query) && !id.contains(&query) {
                                 continue;
                             }
                         }
@@ -1070,7 +1096,7 @@ impl Menus {
                     sub.push_str(&format!("{:016X}", game.program_id));
                     ui.label(RichText::new(sub).font(theme::regular(12.0)).color(theme::TEXT_FAINT));
                     if let Some(problem) = &game.problem {
-                        ui.add(egui::Label::new(RichText::new(problem).color(theme::BAD)).wrap());
+                        ui.add(egui::Label::new(RichText::new(crate::library::problem_text(problem)).color(theme::BAD)).wrap());
                         return;
                     }
                     ui.horizontal_wrapped(|ui| {
@@ -1089,7 +1115,7 @@ impl Menus {
                             theme::chip(ui, "Own settings", theme::VIOLET_BRIGHT);
                         }
                         if let Some(update) = &game.update {
-                            theme::chip(ui, &format!("Update {}", zakuro_fs::version_name(update.version)), theme::TEXT_DIM);
+                            theme::chip(ui, &tf("Update {}", &[&zakuro_fs::version_name(update.version)]), theme::TEXT_DIM);
                         }
                         if !game.dlc.is_empty() {
                             theme::chip(ui, "DLC", theme::TEXT_DIM);
@@ -1099,7 +1125,7 @@ impl Menus {
                 if game.problem.is_some() {
                     return;
                 }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center).with_main_wrap(true), |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     let play = theme::button_sized(ui, "Play", Tone::Primary, 32.0);
                     if theme::take_focus_request(ui.ctx()) {
@@ -1123,15 +1149,15 @@ impl Menus {
                             if theme::button(ui, "Cancel", Tone::Quiet).clicked() {
                                 actions.push(Action::CancelRecompile(game.program_id));
                             }
-                            ui.label(RichText::new("Waiting to recompile").color(theme::TEXT_DIM));
+                            ui.label(RichText::new(tr("Waiting to recompile").as_ref()).color(theme::TEXT_DIM));
                         }
                         _ => {
                             let label = if game.recompiled { "Recompile again" } else { "Recompile" };
-                            if theme::button(ui, label, Tone::Secondary).on_hover_text("Turn the game's code into native C with 3dsrecomp.").clicked() {
+                            if theme::button(ui, label, Tone::Secondary).on_hover_text(tr("Turn the game's code into native C with 3dsrecomp.").as_ref()).clicked() {
                                 actions.push(Action::Recompile(vec![game.wanted()]));
                             }
                             if let Some(Stage::Failed(error)) = job.map(Job::stage) {
-                                ui.label(RichText::new(format!("Failed: {error}")).color(theme::BAD));
+                                ui.label(RichText::new(tf("Failed: {}", &[&tr(&error)])).color(theme::BAD));
                             }
                         }
                     }
@@ -1154,27 +1180,27 @@ impl Menus {
         let top = if self.menu_open { TOP_BAR_HEIGHT + 12.0 } else { 14.0 };
 
         let now = Instant::now();
-        if !self.menu_open {
-            let reserve = if fps.is_some() || fast { 104.0 } else { 0.0 };
-            let height = self.life_hud.paint(&ctx, top, reserve, now);
+        if !self.menu_open && !self.life_hud.hidden() {
             if let Some(banner) = &self.boss_banner {
-                paint_boss_banner(&ctx, banner, top + height, &mut actions);
+                paint_boss_banner(&ctx, banner, top, &mut actions);
             }
         }
         // One slot for short messages. An action takes priority over the startup hint.
         if self.toast.as_ref().is_some_and(|(_, since)| now.duration_since(*since).as_secs_f32() >= 3.0) {
             self.toast = None;
         }
-        if let Some((text, since)) = &self.toast {
-            let age = now.duration_since(*since).as_secs_f32();
-            notices::toast(&ctx, text, self.menu_open.then_some(top), age, 3.0 - age);
-            self.menu_hint_until = None;
-        } else if let Some(until) = self.menu_hint_until {
-            if self.menu_open || now >= until {
+        if self.menu_open || !self.life_hud.hidden() {
+            if let Some((text, since)) = &self.toast {
+                let age = now.duration_since(*since).as_secs_f32();
+                notices::toast(&ctx, &tr(text), (self.menu_open || (self.life_hud.active() && self.boss_banner.is_none())).then_some(top), age, 3.0 - age);
                 self.menu_hint_until = None;
-            } else {
-                let left = until.duration_since(now).as_secs_f32();
-                notices::toast(&ctx, "Menu   F1 / Home", None, 4.0 - left, left);
+            } else if let Some(until) = self.menu_hint_until {
+                if self.menu_open || self.life_hud.active() || now >= until {
+                    self.menu_hint_until = None;
+                } else {
+                    let left = until.duration_since(now).as_secs_f32();
+                    notices::toast(&ctx, &format!("{}   F1 / Home", tr("Menu")), None, 4.0 - left, left);
+                }
             }
         }
 
@@ -1242,7 +1268,7 @@ impl Menus {
 
             let mut right = ui.new_child(UiBuilder::new().max_rect(bar.shrink2(vec2(12.0, 0.0))).layout(Layout::right_to_left(Align::Center)));
             right.spacing_mut().item_spacing.x = 4.0;
-            if theme::close_button(&mut right).on_hover_text("Resume (Esc)").clicked() {
+            if theme::close_button(&mut right).on_hover_text(tr("Resume (Esc)").as_ref()).clicked() {
                 self.close_ingame_submodals();
                 self.menu_open = false;
                 actions.push(Action::Resume);
@@ -1335,7 +1361,7 @@ impl Menus {
                         if ui.add_enabled_ui(saved.is_some(), |ui| theme::button(ui, "Load  F8", Tone::Secondary)).inner.clicked() {
                             actions.push(Action::LoadState);
                         }
-                        ui.label(RichText::new(saved.unwrap_or("Empty slot")).font(theme::regular(12.0)).color(theme::TEXT_FAINT));
+                        ui.label(RichText::new(tr(saved.unwrap_or("Empty slot")).as_ref()).font(theme::regular(12.0)).color(theme::TEXT_FAINT));
                     });
 
                     theme::section(ui, "Screens");
@@ -1408,7 +1434,7 @@ impl Menus {
                         });
                     }
                     if waiting > 0 {
-                        ui.label(RichText::new(format!("{waiting} more waiting to recompile")).color(theme::TEXT_DIM));
+                        ui.label(RichText::new(tf("{} more waiting to recompile", &[&waiting])).color(theme::TEXT_DIM));
                     }
                 });
             });
@@ -1460,11 +1486,11 @@ impl Menus {
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
-                ui.set_width(380.0);
+                ui.set_width(380.0_f32.min((ctx.content_rect().width() - 30.0).max(100.0)));
                 egui::Frame::new().inner_margin(Margin::same(22)).show(ui, |ui| {
-                    ui.label(RichText::new(title).font(theme::semibold(16.0)).color(theme::TEXT));
+                    ui.label(RichText::new(tr(title).as_ref()).font(theme::semibold(16.0)).color(theme::TEXT));
                     ui.add_space(4.0);
-                    ui.add(egui::Label::new(RichText::new(body).color(theme::TEXT_DIM)).wrap());
+                    ui.add(egui::Label::new(RichText::new(tr(body).as_ref()).color(theme::TEXT_DIM)).wrap());
                     ui.add_space(16.0);
                     theme::buttons_right(ui, |ui| {
                         if theme::button(ui, yes, if confirm == Confirm::Quit { Tone::Danger } else { Tone::Primary }).clicked() {
@@ -1588,7 +1614,7 @@ impl Menus {
                 }
                 theme::section(ui, "Yours");
                 if !cheats.iter().any(|cheat| !cheat.3) {
-                    ui.label(RichText::new("No codes yet. Add one below, or put a cheats file in the cheats folder.").color(theme::TEXT_DIM));
+                    ui.label(RichText::new(tr("No codes yet. Add one below, or put a cheats file in the cheats folder.").as_ref()).color(theme::TEXT_DIM));
                 }
                 for (index, (name, enabled, notes, _)) in cheats.iter().enumerate().filter(|(_, cheat)| !cheat.3) {
                     let mut on = *enabled;
@@ -1608,7 +1634,7 @@ impl Menus {
                 if theme::button(ui, "Add code", Tone::Primary).clicked() && !self.cheat_code.trim().is_empty() {
                     actions.push(Action::AddCheat(std::mem::take(&mut self.cheat_name), std::mem::take(&mut self.cheat_code)));
                 }
-                if theme::button(ui, "Reload", Tone::Secondary).on_hover_text("Read the cheats again from their file.").clicked() {
+                if theme::button(ui, "Reload", Tone::Secondary).on_hover_text(tr("Read the cheats again from their file.").as_ref()).clicked() {
                     actions.push(Action::ReloadCheats);
                 }
                 if theme::button(ui, "Folder", Tone::Secondary).clicked() {
@@ -1683,7 +1709,7 @@ impl Menus {
                     actions.push(Action::LeaveRoom);
                 }
             }
-            if theme::button_sized(&mut buttons, "Co-op debug", Tone::Faint, 32.0).on_hover_text("Inspect live co-op mailbox, playback clock, animations, held items and VFX (F3).").clicked() {
+            if theme::button_sized(&mut buttons, "Co-op debug", Tone::Faint, 32.0).on_hover_text(tr("Inspect live co-op mailbox, playback clock, animations, held items and VFX (F3).").as_ref()).clicked() {
                 self.coop_debug_open = !self.coop_debug_open;
             }
             let hints = Rect::from_min_max(inner.min, pos2(buttons.min_rect().left() - 12.0, inner.bottom()));
@@ -1712,7 +1738,7 @@ impl Menus {
     fn mp_profile(&mut self, ui: &mut Ui, settings: &mut Settings) {
         theme::section(ui, "Your Link");
         theme::custom_row(ui, "Nickname", |ui| {
-            ui.add(theme::text_field(&mut settings.nickname, "Player").char_limit(10).desired_width(ui.available_width())).on_hover_text("Your name in multiplayer and on the console.");
+            ui.add(theme::text_field(&mut settings.nickname, "Player").char_limit(10).desired_width(ui.available_width())).on_hover_text(tr("Your name in multiplayer and on the console.").as_ref());
         });
         self.mp_link_shortcut(ui, settings);
         mp_coop_options(ui, settings);
@@ -1729,7 +1755,7 @@ impl Menus {
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
                     ui.label(RichText::new(garment_name(settings.link_colour)).font(theme::semibold(14.0)).color(theme::TEXT));
-                    ui.label(RichText::new(scope).font(theme::regular(12.0)).color(theme::TEXT_DIM));
+                    ui.label(RichText::new(tr(scope).as_ref()).font(theme::regular(12.0)).color(theme::TEXT_DIM));
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if theme::button(ui, "Customize", Tone::Secondary).clicked() {
@@ -1754,7 +1780,7 @@ impl Menus {
         }
         theme::section(ui, "Join by address");
         theme::custom_row(ui, "Address", |ui| {
-            ui.add(theme::text_field(&mut settings.room_address, "192.168.1.20:24873").desired_width(ui.available_width().min(240.0))).on_hover_text("The address the host's multiplayer window shows.");
+            ui.add(theme::text_field(&mut settings.room_address, "192.168.1.20:24873").desired_width(ui.available_width().min(240.0))).on_hover_text(tr("The address the host's multiplayer window shows.").as_ref());
         });
         theme::custom_row(ui, "Password", |ui| {
             ui.add(theme::text_field(&mut self.room_password, "None").password(true).desired_width(ui.available_width().min(240.0)));
@@ -1767,7 +1793,7 @@ impl Menus {
         });
         theme::section(ui, "Host a room");
         theme::custom_row(ui, "Name", |ui| {
-            ui.add(theme::text_field(&mut settings.room_name, &format!("{}'s room", settings.nickname)).desired_width(ui.available_width().min(220.0)));
+            ui.add(theme::text_field(&mut settings.room_name, &tf("{}'s room", &[&settings.nickname])).desired_width(ui.available_width().min(220.0)));
         });
         theme::custom_row(ui, "Port", |ui| {
             ui.add(egui::DragValue::new(&mut settings.room_port).range(1024..=65535));
@@ -1778,7 +1804,7 @@ impl Menus {
                 actions.push(Action::HostRoom);
             }
             ui.add(
-                egui::Label::new(RichText::new("Share the address once the room opens.").font(theme::regular(12.0)).color(theme::TEXT_FAINT)).truncate(),
+                egui::Label::new(RichText::new(tr("Share the address once the room opens.").as_ref()).font(theme::regular(12.0)).color(theme::TEXT_FAINT)).truncate(),
             );
         });
     }
@@ -1797,13 +1823,13 @@ impl Menus {
         self.mp_link_shortcut(ui, settings);
         if let Some(note) = &room.coop_note {
             ui.add_space(4.0);
-            ui.add(egui::Label::new(RichText::new(note).font(theme::regular(12.5)).color(theme::OCHRE)).wrap());
+            ui.add(egui::Label::new(RichText::new(tr(note).as_ref()).font(theme::regular(12.5)).color(theme::OCHRE)).wrap());
         }
         if let Some(download_play) = &room.download_play {
             theme::section(ui, "Download Play");
             match &download_play.doing {
                 Some((doing, progress)) => {
-                    ui.label(RichText::new(doing).color(theme::TEXT));
+                    ui.label(RichText::new(tr(doing).as_ref()).color(theme::TEXT));
                     if let Some(progress) = progress {
                         theme::progress_bar(ui, *progress, ui.available_width());
                     }
@@ -1812,7 +1838,7 @@ impl Menus {
                     }
                 }
                 None if download_play.offers.is_empty() => {
-                    ui.label(RichText::new("Nobody in the room offers Download Play right now.").font(theme::regular(12.5)).color(theme::TEXT_DIM));
+                    ui.label(RichText::new(tr("Nobody in the room offers Download Play right now.").as_ref()).font(theme::regular(12.5)).color(theme::TEXT_DIM));
                 }
                 None => {
                     for (index, offer) in download_play.offers.iter().enumerate() {
@@ -1828,7 +1854,7 @@ impl Menus {
                                 }
                                 ui.vertical(|ui| {
                                     ui.label(RichText::new(&offer.title).font(theme::semibold(13.5)).color(theme::TEXT));
-                                    ui.label(RichText::new(format!("From {}, {} of {} joined", offer.host, offer.guests, offer.most)).font(theme::regular(12.0)).color(theme::TEXT_DIM));
+                                    ui.label(RichText::new(tf("From {}, {} of {} joined", &[&offer.host, &offer.guests, &offer.most])).font(theme::regular(12.0)).color(theme::TEXT_DIM));
                                 });
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if ui.add_enabled_ui(offer.blocked.is_none(), |ui| theme::button(ui, "Join", Tone::Primary)).inner.clicked() {
@@ -1837,7 +1863,7 @@ impl Menus {
                                 });
                             });
                             if let Some(why) = &offer.blocked {
-                                ui.add(egui::Label::new(RichText::new(why).font(theme::regular(12.0)).color(theme::TEXT_DIM)).wrap());
+                                ui.add(egui::Label::new(RichText::new(tr(why).as_ref()).font(theme::regular(12.0)).color(theme::TEXT_DIM)).wrap());
                             }
                         });
                     }
@@ -1856,13 +1882,13 @@ impl Menus {
                     ui.horizontal(|ui| {
                         ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing.y = 2.0;
-                            ui.label(theme::caps_text(label, 10.5, theme::TEXT_FAINT));
+                            ui.label(theme::caps_text(&tr(label), 10.5, theme::TEXT_FAINT));
                             ui.label(RichText::new(address).font(theme::mono(13.5)).color(theme::TEXT));
                         });
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if theme::button(ui, "Copy", Tone::Secondary).on_hover_text("Copy it, to paste it where the others will read it.").clicked() {
+                            if theme::button(ui, "Copy", Tone::Secondary).on_hover_text(tr("Copy it, to paste it where the others will read it.").as_ref()).clicked() {
                                 ui.ctx().copy_text(address.clone());
-                                self.toast = Some((format!("{address} copied"), Instant::now()));
+                                self.toast = Some((tf("{} copied", &[address]), Instant::now()));
                             }
                         });
                     });
@@ -1870,7 +1896,7 @@ impl Menus {
             }
             ui.add(
                 egui::Label::new(
-                    RichText::new("Local players can find your room in Multiplayer. For online play, forward the port and share your public address and port.")
+                    RichText::new(tr("Local players can find your room in Multiplayer. For online play, forward the port and share your public address and port.").as_ref())
                         .font(theme::regular(12.0))
                         .color(theme::TEXT_FAINT),
                 )
@@ -1963,15 +1989,15 @@ impl Menus {
                             });
                         });
 
-                        theme::section(ui, &format!("Playback & Slots ({} peers)", view.peer_count));
+                        theme::section(ui, &tf("Playback & Slots ({} peers)", &[&view.peer_count]));
                         for s in 0..SLOTS {
                             let slot = &view.slots[s];
                             theme::card_frame().inner_margin(Margin::symmetric(10, 5)).show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 ui.horizontal(|ui| {
-                                    ui.label(RichText::new(format!("Slot {s}")).font(theme::semibold(13.0)).color(theme::TEXT));
+                                    ui.label(RichText::new(tf("Slot {}", &[&s])).font(theme::semibold(13.0)).color(theme::TEXT));
                                     if slot.occupied {
-                                        theme::chip(ui, &format!("{} · {}", slot.label, slot.colour.name()), swatch_colour(slot.colour));
+                                        theme::chip(ui, &format!("{} · {}", slot.label, tr(slot.colour.name())), swatch_colour(slot.colour));
                                         if slot.held {
                                             theme::chip(ui, "Held", theme::BAD);
                                         } else if slot.extrapolating {
@@ -2125,11 +2151,12 @@ impl Menus {
             inventory::tunic(ui.painter(), center, side, settings.link_colour);
             let at = center + vec2(side * 0.5 + 12.0, 0.0);
             if !compact {
-                ui.painter().text(at - vec2(0.0, 16.0), Align2::LEFT_CENTER, "Equipped", theme::semibold(12.5), theme::OCHRE);
+                ui.painter().text(at - vec2(0.0, 16.0), Align2::LEFT_CENTER, tr("Equipped"), theme::semibold(12.5), theme::OCHRE);
             }
             let name = garment_name(settings.link_colour);
             let y = if compact { 2.0 } else { 14.0 };
-            ui.painter().text(at + vec2(0.0, y), Align2::LEFT_CENTER, name, theme::display(if compact { 18.0 } else { 23.0 }), theme::TEXT);
+            let label = theme::fit(ui.painter(), name, theme::display(if compact { 18.0 } else { 23.0 }), theme::TEXT, ui.max_rect().right() - at.x);
+            ui.painter().galley(at + vec2(0.0, y - label.size().y / 2.0), label, theme::TEXT);
             let mut exit = ui.new_child(UiBuilder::new().max_rect(title.shrink2(vec2(12.0, 0.0))).layout(Layout::right_to_left(Align::Center)));
             close |= theme::close_button(&mut exit).clicked();
         });
@@ -2187,7 +2214,7 @@ impl Menus {
 
             let body = ui.available_rect_before_wrap();
             ui.allocate_rect(body, Sense::hover());
-            let left_width = (body.width() * 0.6).floor();
+            let left_width = (body.width() * 0.6).max(body.width().min(392.0)).floor();
             let left = Rect::from_min_max(body.min, pos2(body.left() + left_width, body.bottom()));
             let right = Rect::from_min_max(pos2(left.right(), body.top()), body.max);
             ui.painter().line_segment([pos2(left.right(), body.top() + 14.0), pos2(left.right(), body.bottom() - 14.0)], Stroke::new(1.0, theme::LINE));
@@ -2198,13 +2225,13 @@ impl Menus {
                 egui::Frame::new().inner_margin(Margin { left: 18, right: 16, top: 12, bottom: 16 }).show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 6.0;
                     ui.add(theme::text_field(&mut self.settings_search, "Search settings").desired_width(f32::INFINITY));
-                    let query = self.settings_search.trim().to_ascii_lowercase();
+                    let query = self.settings_search.trim().to_lowercase();
                     if query.is_empty() {
                         self.settings_page(ui, self.settings_tab, settings, own, &mut actions);
                     } else {
                         let mut any = false;
                         for page in SettingsTab::ALL {
-                            if matches_query(&query, page.keywords()) {
+                            if tab_matches(&query, page) {
                                 any = true;
                                 theme::section(ui, page.label());
                                 self.settings_page(ui, page, settings, own, &mut actions);
@@ -2212,7 +2239,7 @@ impl Menus {
                         }
                         if !any {
                             ui.add_space(12.0);
-                            ui.label(RichText::new(format!("Nothing matches \u{201c}{}\u{201d}.", self.settings_search.trim())).color(theme::TEXT_DIM));
+                            ui.label(RichText::new(tf("Nothing matches \u{201c}{}\u{201d}.", &[&self.settings_search.trim()])).color(theme::TEXT_DIM));
                         }
                     }
                 });
@@ -2244,7 +2271,10 @@ impl Menus {
 
     fn describe(&mut self, row: &theme::RowState, title: &str, body: &str) {
         if row.hot {
-            self.detail = Some(Detail { title: title.to_owned(), body: body.to_owned() });
+            self.detail = Some(Detail {
+                title: tr(title).into_owned(),
+                body: tr(body).into_owned(),
+            });
         }
     }
 
@@ -2298,7 +2328,7 @@ impl Menus {
 
     fn page_general(&mut self, ui: &mut Ui, settings: &mut Settings, actions: &mut Vec<Action>) {
         theme::section(ui, "Library");
-        let folder = settings.games.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "None".to_owned());
+        let folder = settings.games.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| tr("None").into_owned());
         let has_folder = settings.games.is_some();
         let row = theme::custom_row(ui, "Games folder", |ui| {
             if ui.add_enabled_ui(has_folder, |ui| theme::button_sized(ui, "Rescan", Tone::Secondary, 24.0)).inner.clicked() {
@@ -2312,6 +2342,8 @@ impl Menus {
         self.describe(&row, "Games folder", "The folder ALBW looks in for decrypted .3ds, .cci, .cxi and .cia files of your own cartridges.");
         let row = theme::choice_row(ui, "Console language", &mut settings.language, &options(&Language::ALL, Language::name));
         self.describe(&row, "Console language", "The language the console tells games to use. A Link Between Worlds EUR picks its text language from it. Applies when a game starts or is reset.");
+        let row = interface_language(ui, settings);
+        self.describe(&row, "Interface language", "The language ALBW's menus and messages use.");
 
         theme::section(ui, "Emulation");
         let row = theme::choice_row(ui, "Code path", &mut settings.recompiled, &[(true, "Native C"), (false, "Interpreter")]);
@@ -2338,7 +2370,7 @@ impl Menus {
             theme::section(ui, "Updates");
             let row = theme::toggle_row(ui, "Automatic updates", &mut settings.auto_updates);
             self.describe(&row, "Automatic updates", "Check stable GitHub releases at startup. Install after closing all ALBW windows. Your saves, settings and mods stay in place.");
-            theme::info_row(ui, "GitHub", &self.update_status, theme::TEXT_DIM);
+            theme::info_row(ui, "GitHub", &tr(&self.update_status), theme::TEXT_DIM);
         }
 
         theme::section(ui, "Title screen");
@@ -2350,7 +2382,7 @@ impl Menus {
             if has_background && theme::button_sized(ui, "Default", Tone::Secondary, 24.0).clicked() {
                 settings.background = None;
             }
-            let name = settings.background.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "Default".to_owned());
+            let name = settings.background.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| tr("Default").into_owned());
             ui.add(egui::Label::new(RichText::new(name).font(theme::regular(13.0)).color(theme::TEXT)).truncate());
         });
         self.describe(&row, "Backdrop", "A picture of your own behind the title screen, such as a screenshot of the game.");
@@ -2402,7 +2434,7 @@ impl Menus {
     fn page_layout(&mut self, ui: &mut Ui, settings: &mut Settings, actions: &mut Vec<Action>) {
         theme::section(ui, "Arrangement");
         let row = theme::choice_row(ui, "Screen layout", &mut settings.layout, &options(&Screens::ALL, layout_short));
-        self.describe(&row, "Screen layout", &format!("{}. F9 goes through the layouts while playing.", settings.layout.name()));
+        self.describe(&row, "Screen layout", &tf("{}. F9 goes through the layouts while playing.", &[&tr(settings.layout.name())]));
         let row = theme::custom_row(ui, "Presets", |ui| {
             let presets = [("Streamer", CustomLayoutSettings::streamer_dual()), ("Cinema", CustomLayoutSettings::cinema()), ("Corner", CustomLayoutSettings::large_top_corner())];
             for (label, preset) in presets {
@@ -2462,7 +2494,7 @@ impl Menus {
     fn page_input(&mut self, ui: &mut Ui, settings: &mut Settings) {
         theme::section(ui, "Speed up");
         if self.in_multiplayer {
-            ui.label(RichText::new("Solo only — disabled while in a multiplayer room.").font(theme::regular(12.0)).color(theme::OCHRE));
+            ui.label(RichText::new(tr("Solo only — disabled while in a multiplayer room.").as_ref()).font(theme::regular(12.0)).color(theme::OCHRE));
         }
         ui.add_enabled_ui(!self.in_multiplayer, |ui| {
             let row = theme::choice_row(ui, "Speed", &mut settings.speed_up, &options(&SpeedUp::ALL, SpeedUp::name));
@@ -2585,7 +2617,7 @@ impl Menus {
     fn page_cheats(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
         theme::section(ui, "Cheats");
         if !self.game_running {
-            ui.add(egui::Label::new(RichText::new("Cheats belong to the running game. Start the game to turn its codes on, add some or reload them.").font(theme::regular(12.5)).color(theme::TEXT_DIM)).wrap());
+            ui.add(egui::Label::new(RichText::new(tr("Cheats belong to the running game. Start the game to turn its codes on, add some or reload them.").as_ref()).font(theme::regular(12.5)).color(theme::TEXT_DIM)).wrap());
             let row = theme::action_row(ui, "Open cheats folder", None);
             if row.response.clicked() {
                 actions.push(Action::CheatsFolder);
@@ -2649,7 +2681,7 @@ impl Menus {
         self.describe(&row, "Reset all settings", "Puts every setting back as it came, the games folder and bindings included. Saves are not touched.");
         if own {
             ui.add_space(4.0);
-            ui.label(RichText::new("The running game has settings of its own. What you change here that it has its own value of changes for it alone, the rest for every game.").font(theme::regular(12.0)).color(theme::TEXT_DIM));
+            ui.label(RichText::new(tr("The running game has settings of its own. What you change here that it has its own value of changes for it alone, the rest for every game.").as_ref()).font(theme::regular(12.0)).color(theme::TEXT_DIM));
         }
         theme::section(ui, "Help");
         let row = theme::action_row(ui, "Multiplayer rooms", None);
@@ -2673,7 +2705,7 @@ impl Menus {
     fn detail_pane(&mut self, ui: &mut Ui, settings: &mut Settings, actions: &mut Vec<Action>) {
         let (title, body) = match &self.detail {
             Some(detail) => (detail.title.clone(), detail.body.clone()),
-            None => (self.settings_tab.label().to_owned(), self.settings_tab.summary().to_owned()),
+            None => (tr(self.settings_tab.label()).into_owned(), tr(self.settings_tab.summary()).into_owned()),
         };
         ui.label(RichText::new(title).font(theme::semibold(16.0)).color(theme::TEXT));
         ui.add_space(4.0);
@@ -2682,7 +2714,7 @@ impl Menus {
 
         match self.settings_tab {
             SettingsTab::Layout | SettingsTab::Video => {
-                ui.label(theme::caps_text("Preview", 11.0, theme::TEXT_FAINT));
+                ui.label(theme::caps_text(&tr("Preview"), 11.0, theme::TEXT_FAINT));
                 ui.add_space(4.0);
                 let mut preview = effective_custom_layout(settings.layout, settings.custom_layout);
                 if screen_studio_canvas(ui, &mut preview, settings.top_shape.width()) {
@@ -2691,22 +2723,22 @@ impl Menus {
                     settings.custom_layout = preview;
                 }
                 ui.add_space(6.0);
-                ui.label(RichText::new(format!("{}  ·  drag a screen to move it", layout_short(settings.layout))).font(theme::regular(12.0)).color(theme::TEXT_FAINT));
+                ui.label(RichText::new(tf("{}  ·  drag a screen to move it", &[&tr(layout_short(settings.layout))])).font(theme::regular(12.0)).color(theme::TEXT_FAINT));
             }
             SettingsTab::Input => {
-                ui.label(theme::caps_text("Touchpad", 11.0, theme::TEXT_FAINT));
+                ui.label(theme::caps_text(&tr("Touchpad"), 11.0, theme::TEXT_FAINT));
                 ui.add_space(4.0);
                 dualsense_touchpad_visualizer(ui, self.touch_status, settings.touchpad_mode);
                 if self.rebinding.is_some() || self.rebinding_pad.is_some() {
                     ui.add_space(12.0);
                     theme::card_frame().show(ui, |ui| {
-                        ui.label(RichText::new("Waiting for input").font(theme::semibold(13.5)).color(theme::OCHRE_BRIGHT));
-                        ui.label(RichText::new("Press the button or key to bind. Escape leaves the binding as it was.").color(theme::TEXT_DIM));
+                        ui.label(RichText::new(tr("Waiting for input").as_ref()).font(theme::semibold(13.5)).color(theme::OCHRE_BRIGHT));
+                        ui.label(RichText::new(tr("Press the button or key to bind. Escape leaves the binding as it was.").as_ref()).color(theme::TEXT_DIM));
                     });
                 }
             }
             SettingsTab::General => {
-                ui.label(theme::caps_text("A Link Between Worlds save", 11.0, theme::TEXT_FAINT));
+                ui.label(theme::caps_text(&tr("A Link Between Worlds save"), 11.0, theme::TEXT_FAINT));
                 ui.add_space(4.0);
                 let status = self.azahar_save_status.clone().unwrap_or_else(|| "user/savedata/00040000000EC400".to_owned());
                 theme::card_frame().show(ui, |ui| {
@@ -2723,14 +2755,15 @@ impl Menus {
                 });
             }
             SettingsTab::Link => {
-                ui.label(theme::caps_text("Preview", 11.0, theme::TEXT_FAINT));
+                ui.label(theme::caps_text(&tr("Preview"), 11.0, theme::TEXT_FAINT));
                 ui.add_space(4.0);
                 let scope = if settings.solo_tunic { "Active in solo and multiplayer" } else { "Active in multiplayer only" };
                 theme::card_frame().show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.vertical_centered(|ui| {
                         if settings.show_nametags {
-                            let preview_name = if settings.nickname.trim().is_empty() { "Player" } else { settings.nickname.trim() };
+                            let default_name = tr("Player");
+                            let preview_name = if settings.nickname.trim().is_empty() { default_name.as_ref() } else { settings.nickname.trim() };
                             let (tag_rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
                             paint_nametag(ui.painter(), tag_rect.expand(40.0), tag_rect.center(), preview_name, settings.nametag_size.scale());
                         } else {
@@ -2738,10 +2771,10 @@ impl Menus {
                         }
                         show_tunic(ui, settings.link_colour, ui.available_width().min(120.0));
                         ui.add_space(6.0);
-                        ui.label(RichText::new(scope).font(theme::semibold(12.5)).color(theme::OCHRE_BRIGHT));
+                        ui.label(RichText::new(tr(scope).as_ref()).font(theme::semibold(12.5)).color(theme::OCHRE_BRIGHT));
                     });
                     ui.add_space(6.0);
-                    ui.add(egui::Label::new(RichText::new("Changing colour keeps your current armour and defence.").font(theme::regular(12.0)).color(theme::TEXT_FAINT)).wrap());
+                    ui.add(egui::Label::new(RichText::new(tr("Changing colour keeps your current armour and defence.").as_ref()).font(theme::regular(12.0)).color(theme::TEXT_FAINT)).wrap());
                 });
             }
             _ => {}
@@ -2757,13 +2790,13 @@ impl Menus {
         let before = game.clone();
         let general: &Settings = settings;
         let mut closed = false;
-        let title = format!("Settings for {name}");
+        let title = tf("Settings for {}", &[&name]);
         let popup = theme::modal(ctx, "game settings", vec2(600.0, 600.0), if self.menu_open { TOP_BAR_HEIGHT } else { 0.0 }, |ui| {
             let mut tab = 0u8;
             closed = theme::tab_bar(ui, &[(0u8, title.as_str())], &mut tab, |_| {});
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 egui::Frame::new().inner_margin(Margin { left: 20, right: 20, top: 12, bottom: 16 }).show(ui, |ui| {
-                    ui.add(egui::Label::new(RichText::new("Tick what this game does its own way. The rest follows the general settings.").color(theme::TEXT_DIM)).wrap());
+                    ui.add(egui::Label::new(RichText::new(tr("Tick what this game does its own way. The rest follows the general settings.").as_ref()).color(theme::TEXT_DIM)).wrap());
                     theme::section(ui, "Graphics & pacing");
                     own(ui, &mut game.hardware_rasterizer, &general.hardware_rasterizer, rasterizer);
                     own(ui, &mut game.resolution, &general.resolution, resolution);
@@ -2787,7 +2820,7 @@ impl Menus {
                     own(ui, &mut game.language, &general.language, language);
                     own(ui, &mut game.recompiled, &general.recompiled, code);
                     ui.add_space(10.0);
-                    ui.add(egui::Label::new(RichText::new("Resolution, texture packs, language and the code path apply when the game starts or is reset.").font(theme::regular(12.0)).color(theme::TEXT_FAINT)).wrap());
+                    ui.add(egui::Label::new(RichText::new(tr("Resolution, texture packs, language and the code path apply when the game starts or is reset.").as_ref()).font(theme::regular(12.0)).color(theme::TEXT_FAINT)).wrap());
                     ui.add_space(8.0);
                     if ui.add_enabled_ui(game != GameSettings::default(), |ui| theme::button(ui, "Follow the general settings in everything", Tone::Secondary)).inner.clicked() {
                         game = GameSettings::default();
@@ -2845,10 +2878,13 @@ impl Menus {
     /// Asks whether to download a compiler when none is installed.
     pub fn compiler_offer(&mut self, ctx: &egui::Context) -> Option<Action> {
         let games = self.compiler_offer.clone()?;
-        let size = crate::zig::download_size().map_or_else(String::new, |size| format!(" It is {} MB to download and about 400 MB unpacked.", size / 1_000_000));
+        let size = crate::zig::download_size().map_or_else(String::new, |size| tf("Download: {} MB · Disk: ~400 MB", &[&(size / 1_000_000)]));
         let mut action = None;
         let popup = theme::dialog(ctx, "Compiler Needed", "A compiler is needed", 440.0, |ui| {
-            ui.add(egui::Label::new(RichText::new(format!("Recompiling turns the game's code into C, then compiles it, and no C compiler was found. ALBW can download a portable Zig toolchain into its own folder.{size}")).color(theme::TEXT_DIM)).wrap());
+            ui.add(egui::Label::new(RichText::new(tr("No C compiler found. ALBW can download Zig to its own folder to recompile the game.").as_ref()).color(theme::TEXT_DIM)).wrap());
+            if !size.is_empty() {
+                ui.label(size);
+            }
             ui.add_space(14.0);
             theme::buttons_right(ui, |ui| {
                 let download = theme::button(ui, "Download and recompile", Tone::Primary);
@@ -2875,7 +2911,7 @@ impl Menus {
         let room = (ctx.content_rect().height() - 180.0).max(60.0);
         let popup = theme::dialog(ctx, "message", theme::APP_NAME, 460.0, |ui| {
             egui::ScrollArea::vertical().max_height(room).show(ui, |ui| {
-                ui.add(egui::Label::new(RichText::new(text.as_str()).color(theme::TEXT)).wrap());
+                ui.add(egui::Label::new(RichText::new(tr(&text).as_ref()).color(theme::TEXT)).wrap());
             });
             ui.add_space(14.0);
             theme::buttons_right(ui, |ui| {
@@ -2919,9 +2955,9 @@ fn garment_name(colour: LinkColour) -> String {
         return format!("{} · {}", garment_name(colour.skin()), colour.name());
     }
     match colour {
-        LinkColour::Blue => "Blue mail".into(),
-        LinkColour::MailRed => "Red mail".into(),
-        c => format!("{} tunic", c.name()),
+        LinkColour::Blue => tr("Blue mail").into_owned(),
+        LinkColour::MailRed => tr("Red mail").into_owned(),
+        c => tf("{} tunic", &[&tr(c.name())]),
     }
 }
 
@@ -2944,7 +2980,7 @@ fn wardrobe(ui: &mut Ui, chosen: &mut LinkColour, height: f32) {
             let label = if index == 0 { "Skin" } else { "Colour" };
             let at = pos2(area.left() + 2.0, y + section * 0.5 + if compact { 2.0 } else { 4.0 });
             let font = theme::display(if compact { 14.0 } else { 17.0 });
-            let text = ui.painter().text(at, Align2::LEFT_CENTER, label, font, theme::OCHRE_BRIGHT);
+            let text = ui.painter().text(at, Align2::LEFT_CENTER, tr(label), font, theme::OCHRE_BRIGHT);
             let middle = y + section * 0.5;
             let mut end = area.right();
             if index == 1 {
@@ -2956,11 +2992,11 @@ fn wardrobe(ui: &mut Ui, chosen: &mut LinkColour, height: f32) {
                 let active = chosen.from_game();
                 let hot = reset.has_focus() || reset.hovered();
                 let ink = if hot { theme::TEXT } else if active { theme::OCHRE_BRIGHT } else { theme::OCHRE };
-                reset.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, ui.is_enabled(), active, "Original"));
+                reset.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, ui.is_enabled(), active, tr("Original").as_ref()));
                 if hot || active {
                     ui.painter().rect_stroke(rect.shrink(0.5), 4.0, Stroke::new(1.0, ink), egui::StrokeKind::Inside);
                 }
-                ui.painter().text(rect.center(), Align2::CENTER_CENTER, "Original", theme::semibold(if compact { 12.0 } else { 13.0 }), ink);
+                ui.painter().text(rect.center(), Align2::CENTER_CENTER, tr("Original"), theme::semibold(if compact { 12.0 } else { 13.0 }), ink);
                 end = rect.left() - 10.0;
             }
             ui.painter().line_segment([pos2(text.right() + 10.0, middle), pos2(end, middle)], Stroke::new(1.0, theme::LINE));
@@ -2998,7 +3034,7 @@ fn wardrobe(ui: &mut Ui, chosen: &mut LinkColour, height: f32) {
         };
         response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, ui.is_enabled(), selected, name));
         let hot = response.hovered() || response.has_focus();
-        inventory::slot(ui.painter(), response.rect, colour, name, selected, hot);
+        inventory::slot(ui.painter(), response.rect, colour, &tr(name), selected, hot);
         response.on_hover_cursor(CursorIcon::PointingHand);
     }
 }
@@ -3018,7 +3054,7 @@ fn searching_card(ui: &mut Ui) {
     let painter = ui.painter();
     dashed_outline(painter, rect, theme::LINE_STRONG);
     let dots = 1 + (ui.input(|input| input.time) * 2.0) as usize % 3;
-    let text = format!("Searching your local network{}", ".".repeat(dots));
+    let text = tf("Searching your local network{}", &[&".".repeat(dots)]);
     let galley = painter.layout_no_wrap(text, theme::display_italic(14.0), theme::TEXT_FAINT);
     painter.galley(pos2(rect.left() + 16.0, rect.center().y - galley.size().y / 2.0), galley, theme::TEXT_FAINT);
     ui.ctx().request_repaint_after(Duration::from_millis(500));
@@ -3037,8 +3073,8 @@ fn nearby_card(ui: &mut Ui, room: &NearbyRoom) -> Option<String> {
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 ui.label(RichText::new(&room.name).font(theme::semibold(14.5)).color(theme::TEXT));
-                let lock = if room.password { "  ·  password" } else { "" };
-                ui.label(RichText::new(format!("{} of {} players  ·  {}{lock}", room.members, room.most, room.address)).font(theme::regular(12.5)).color(theme::TEXT_DIM));
+                let lock = if room.password { tr("  ·  password") } else { std::borrow::Cow::Borrowed("") };
+                ui.label(RichText::new(tf("{} of {} players  ·  {}{}", &[&room.members, &room.most, &room.address, &lock.as_ref()])).font(theme::regular(12.5)).color(theme::TEXT_DIM));
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if theme::button(ui, "Join", Tone::Primary).clicked() {
@@ -3060,7 +3096,7 @@ fn mp_header(ui: &mut Ui, rect: Rect, room: Option<&RoomView>) -> bool {
     royal::header(&painter, rect);
     painter.line_segment([rect.left_bottom(), rect.right_bottom()], Stroke::new(1.0, theme::LINE_STRONG));
     theme::icon_users(&painter, pos2(rect.left() + 24.0, rect.center().y), 9.0, theme::OCHRE);
-    let title = theme::caps(&painter, "Multiplayer", 12.5, theme::OCHRE_BRIGHT);
+    let title = theme::caps(&painter, &tr("Multiplayer"), 12.5, theme::OCHRE_BRIGHT);
     let title_left = rect.left() + 40.0;
     let title_right = title_left + title.size().x;
     painter.galley(pos2(title_left, rect.center().y - title.size().y / 2.0 + theme::serif_nudge(12.5 * 1.32)), title, theme::OCHRE_BRIGHT);
@@ -3107,7 +3143,7 @@ fn room_banner(ui: &mut Ui, rect: Rect, room: &RoomView) {
     painter.circle_filled(badge_center, 14.0, theme::OCHRE_WASH);
     theme::icon_users(painter, badge_center, 9.5, theme::OCHRE_BRIGHT);
     let count = painter.layout_no_wrap(format!("{} / {}", room.members.len(), room.most), theme::display(22.0), theme::OCHRE_BRIGHT);
-    let players = theme::caps(painter, "Players", 10.0, theme::TEXT_FAINT);
+    let players = theme::caps(painter, &tr("Players"), 10.0, theme::TEXT_FAINT);
     let right = card.right() - 18.0;
     let block = count.size().y + players.size().y;
     let top = card.center().y - block / 2.0;
@@ -3120,8 +3156,8 @@ fn room_banner(ui: &mut Ui, rect: Rect, room: &RoomView) {
     job.wrap = egui::text::TextWrapping::truncate_at_width(room_width);
     let name = painter.layout_job(job);
     let how = match room.port {
-        Some(port) => format!("Hosted on this computer, port {port}"),
-        None => "Joined".to_owned(),
+        Some(port) => tf("Hosted on this computer, port {}", &[&port]),
+        None => tr("Joined").into_owned(),
     };
     let how = painter.layout_no_wrap(how, theme::regular(12.5), theme::TEXT_DIM);
     let block = name.size().y + how.size().y;
@@ -3176,16 +3212,16 @@ fn member_card(ui: &mut Ui, member: &MemberView, hosting: bool, actions: &mut Ve
                         };
                         theme::status(ui, word, colour);
                     }
-                    let colour = member.colour.map(|colour| format!("{}  ·  ", colour.name())).unwrap_or_default();
-                    ui.add(egui::Label::new(RichText::new(format!("{colour}{}", member.doing)).font(theme::regular(12.5)).color(theme::TEXT_DIM)).truncate());
+                    let colour = member.colour.map(|colour| format!("{}  ·  ", tr(colour.name()))).unwrap_or_default();
+                    ui.add(egui::Label::new(RichText::new(format!("{colour}{}", tr(&member.doing))).font(theme::regular(12.5)).color(theme::TEXT_DIM)).truncate());
                 });
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                if hosting && !member.you && theme::button(ui, "Remove", Tone::Danger).on_hover_text("Close their connection to your room.").clicked() {
+                if hosting && !member.you && theme::button(ui, "Remove", Tone::Danger).on_hover_text(tr("Close their connection to your room.").as_ref()).clicked() {
                     actions.push(Action::ShowOut(member.mac));
                 }
-                if !member.you && member.can_join && theme::button(ui, "Join", Tone::Secondary).on_hover_text("Warp your Link next to theirs.").clicked() {
+                if !member.you && member.can_join && theme::button(ui, "Join", Tone::Secondary).on_hover_text(tr("Warp your Link next to theirs.").as_ref()).clicked() {
                     actions.push(Action::JoinPlayer(member.mac));
                 }
             });
@@ -3201,14 +3237,14 @@ fn free_spot(ui: &mut Ui, count: usize) {
     let painter = ui.painter();
     dashed_outline(painter, rect, theme::LINE);
     royal::glyph(painter, rect.left_center() + vec2(34.0, 0.0), 24.0, royal::Glyph::Players, theme::TEXT_FAINT);
-    let text = if count == 1 { "1 open spot".to_owned() } else { format!("{count} open spots") };
+    let text = if count == 1 { tr("1 open spot").into_owned() } else { tf("{} open spots", &[&count]) };
     let galley = painter.layout_no_wrap(text, theme::regular(14.0), theme::TEXT_FAINT);
     painter.galley(pos2(rect.left() + 62.0, rect.center().y - galley.size().y / 2.0), galley, theme::TEXT_FAINT);
 }
 
 /// A button along the top bar, its text in small capitals.
 fn bar_button(ui: &mut Ui, label: &str, danger: bool) -> egui::Response {
-    let galley = theme::caps(ui.painter(), label, 11.5, theme::TEXT);
+    let galley = theme::caps(ui.painter(), &tr(label), 11.5, theme::TEXT);
     let home = label == "Title screen" && ui.ctx().content_rect().width() > 900.0;
     let extra = if home { 22.0 } else { 0.0 };
     let (rect, response) = ui.allocate_exact_size(vec2(galley.size().x + 22.0 + extra, 32.0), Sense::click());
@@ -3225,7 +3261,7 @@ fn bar_button(ui: &mut Ui, label: &str, danger: bool) -> egui::Response {
         (false, true) => theme::TEXT,
         (false, false) => theme::TEXT_DIM,
     };
-    let galley = theme::caps(ui.painter(), label, 11.5, color);
+    let galley = theme::caps(ui.painter(), &tr(label), 11.5, color);
     if home {
         royal::glyph(ui.painter(), rect.left_center() + vec2(18.0, 0.0), 17.0, royal::Glyph::Home, color);
     }
@@ -3257,8 +3293,36 @@ fn binding_grid(ui: &mut Ui, bindings: &[(String, String)], waiting: Option<usiz
     }
 }
 
+fn interface_language(ui: &mut Ui, settings: &mut Settings) -> theme::RowState {
+    let row = theme::choice_row(
+        ui,
+        "Interface language",
+        &mut settings.ui_language,
+        &options(&crate::i18n::UiLanguage::ALL, crate::i18n::UiLanguage::label),
+    );
+    if row.response.changed() {
+        crate::i18n::set(settings.ui_language.resolve());
+        ui.ctx().request_repaint();
+    }
+    row
+}
+
 fn matches_query(query: &str, keywords: &str) -> bool {
     query.split_whitespace().all(|token| keywords.contains(token))
+}
+
+fn tab_matches(query: &str, page: SettingsTab) -> bool {
+    if matches_query(query, page.keywords()) {
+        return true;
+    }
+    let translated = format!(
+        "{} {} {}",
+        tr(page.label()),
+        tr(page.summary()),
+        page.search_labels().iter().map(|label| tr(label)).collect::<Vec<_>>().join(" "),
+    )
+    .to_lowercase();
+    matches_query(query, &translated)
 }
 
 fn effective_custom_layout(layout: Screens, custom: CustomLayoutSettings) -> CustomLayoutSettings {
@@ -3350,7 +3414,7 @@ fn screen_studio_canvas(ui: &mut Ui, value: &mut CustomLayoutSettings, top_width
     let draw_screen = |rect: Rect, label: &str, accent: Color32, hot: bool| {
         let fill = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), if hot { 60 } else { 34 });
         painter.rect(rect, CornerRadius::same(4), fill, Stroke::new(if hot { 2.0 } else { 1.25 }, accent), StrokeKind::Inside);
-        let galley = theme::caps(&painter, label, 10.5, theme::TEXT);
+        let galley = theme::caps(&painter, &tr(label), 10.5, theme::TEXT);
         painter.galley(rect.center() - galley.size() / 2.0, galley, theme::TEXT);
     };
     if value.top_visible {
@@ -3404,7 +3468,7 @@ fn dualsense_touchpad_visualizer(ui: &mut Ui, touch: TouchStatus, mode: Touchpad
         ui.ctx().request_repaint_after(Duration::from_millis(16));
     } else {
         let text = if touch.connected { "Touch the pad to try it" } else { "Connect a DualSense by USB or Bluetooth" };
-        let galley = painter.layout_no_wrap(text.to_owned(), theme::regular(12.0), theme::TEXT_FAINT);
+        let galley = painter.layout_no_wrap(tr(text).into_owned(), theme::regular(12.0), theme::TEXT_FAINT);
         painter.galley(pad_rect.center() - galley.size() / 2.0, galley, theme::TEXT_FAINT);
         ui.ctx().request_repaint_after(Duration::from_millis(if touch.connected { 80 } else { 500 }));
     }
@@ -3414,7 +3478,7 @@ fn dualsense_touchpad_visualizer(ui: &mut Ui, touch: TouchStatus, mode: Touchpad
 fn own<T: Clone>(ui: &mut Ui, own: &mut Option<T>, general: &T, row: impl FnOnce(&mut Ui, &mut T)) {
     ui.horizontal(|ui| {
         let mut ticked = own.is_some();
-        if ui.checkbox(&mut ticked, "").on_hover_text("This game's own value.").changed() {
+        if ui.checkbox(&mut ticked, "").on_hover_text(tr("This game's own value.").as_ref()).changed() {
             *own = ticked.then(|| general.clone());
         }
         let mut value = own.clone().unwrap_or_else(|| general.clone());
@@ -3426,41 +3490,41 @@ fn own<T: Clone>(ui: &mut Ui, own: &mut Option<T>, general: &T, row: impl FnOnce
 }
 
 fn rasterizer(ui: &mut Ui, value: &mut bool) {
-    ui.checkbox(value, "Hardware rasterizer");
+    ui.checkbox(value, tr("Hardware rasterizer").as_ref());
 }
 
 fn resolution(ui: &mut Ui, value: &mut u32) {
-    ui.add(egui::Slider::new(value, 1..=8).text("Internal resolution").suffix("x"));
+    ui.add(egui::Slider::new(value, 1..=8).text(tr("Internal resolution").as_ref()).suffix("x"));
 }
 
 fn target_fps_row(ui: &mut Ui, value: &mut FpsTarget) {
-    egui::ComboBox::from_label("Frame rate").selected_text(value.label()).show_ui(ui, |ui| {
+    egui::ComboBox::from_label(tr("Frame rate").as_ref()).selected_text(tr(value.label()).as_ref()).show_ui(ui, |ui| {
         for t in FpsTarget::ALL {
-            ui.selectable_value(value, t, t.label());
+            ui.selectable_value(value, t, tr(t.label()).as_ref());
         }
     });
 }
 
 fn vsync_row(ui: &mut Ui, value: &mut bool) {
-    ui.checkbox(value, "VSync");
+    ui.checkbox(value, tr("VSync").as_ref());
 }
 
 fn texture_packs(ui: &mut Ui, value: &mut bool) {
-    ui.checkbox(value, "HD texture packs");
+    ui.checkbox(value, tr("HD texture packs").as_ref());
 }
 
 fn interpolation(ui: &mut Ui, value: &mut bool) {
-    ui.checkbox(value, "Frame interpolation");
+    ui.checkbox(value, tr("Frame interpolation").as_ref());
 }
 
 fn window_scale(ui: &mut Ui, value: &mut u32) {
-    ui.add(egui::Slider::new(value, 1..=6).text("Window size").suffix("x"));
+    ui.add(egui::Slider::new(value, 1..=6).text(tr("Window size").as_ref()).suffix("x"));
 }
 
 fn screens(ui: &mut Ui, value: &mut Screens) {
-    egui::ComboBox::from_label("Screen layout").selected_text(layout_short(*value)).show_ui(ui, |ui| {
+    egui::ComboBox::from_label(tr("Screen layout").as_ref()).selected_text(tr(layout_short(*value)).as_ref()).show_ui(ui, |ui| {
         for layout in Screens::ALL {
-            ui.selectable_value(value, layout, layout_short(layout));
+            ui.selectable_value(value, layout, tr(layout_short(layout)).as_ref());
         }
     });
 }
@@ -3468,63 +3532,63 @@ fn screens(ui: &mut Ui, value: &mut Screens) {
 fn custom_screens(ui: &mut Ui, value: &mut CustomLayoutSettings) {
     ui.vertical(|ui| {
         screen_studio_canvas(ui, value, 400.0);
-        ui.add(egui::Slider::new(&mut value.top_scale, 0.25..=2.5).text("Top size"));
-        ui.add(egui::Slider::new(&mut value.bottom_scale, 0.25..=2.5).text("Bottom size"));
+        ui.add(egui::Slider::new(&mut value.top_scale, 0.25..=2.5).text(tr("Top size").as_ref()));
+        ui.add(egui::Slider::new(&mut value.bottom_scale, 0.25..=2.5).text(tr("Bottom size").as_ref()));
         value.clamp_safe();
     });
 }
 
 fn rotation(ui: &mut Ui, value: &mut Orientation) {
-    egui::ComboBox::from_label("Rotation").selected_text(value.name()).show_ui(ui, |ui| {
+    egui::ComboBox::from_label(tr("Rotation").as_ref()).selected_text(tr(value.name()).as_ref()).show_ui(ui, |ui| {
         for orientation in Orientation::ALL {
-            ui.selectable_value(value, orientation, orientation.name());
+            ui.selectable_value(value, orientation, tr(orientation.name()).as_ref());
         }
     });
 }
 
 fn filter(ui: &mut Ui, value: &mut Filter) {
-    egui::ComboBox::from_label("Upscale filter").selected_text(value.name()).show_ui(ui, |ui| {
+    egui::ComboBox::from_label(tr("Upscale filter").as_ref()).selected_text(tr(value.name()).as_ref()).show_ui(ui, |ui| {
         for filter in Filter::ALL {
-            ui.selectable_value(value, filter, filter.name());
+            ui.selectable_value(value, filter, tr(filter.name()).as_ref());
         }
     });
 }
 
 fn integer_scale(ui: &mut Ui, value: &mut bool) {
-    ui.checkbox(value, "Integer scaling");
+    ui.checkbox(value, tr("Integer scaling").as_ref());
 }
 
 fn top_shape(ui: &mut Ui, value: &mut TopShape) {
-    egui::ComboBox::from_label("Top screen aspect").selected_text(value.name()).show_ui(ui, |ui| {
+    egui::ComboBox::from_label(tr("Top screen aspect").as_ref()).selected_text(tr(value.name()).as_ref()).show_ui(ui, |ui| {
         for shape in TopShape::ALL {
-            ui.selectable_value(value, shape, shape.name());
+            ui.selectable_value(value, shape, tr(shape.name()).as_ref());
         }
     });
 }
 
 fn stereo_3d(ui: &mut Ui, value: &mut Stereo3d) {
-    egui::ComboBox::from_label("3D mode").selected_text(value.name()).show_ui(ui, |ui| {
+    egui::ComboBox::from_label(tr("3D mode").as_ref()).selected_text(tr(value.name()).as_ref()).show_ui(ui, |ui| {
         for stereo in Stereo3d::ALL {
-            ui.selectable_value(value, stereo, stereo.name());
+            ui.selectable_value(value, stereo, tr(stereo.name()).as_ref());
         }
     });
 }
 
 fn depth_3d(ui: &mut Ui, value: &mut u32) {
-    ui.add(egui::Slider::new(value, 0..=100).text("3D depth").suffix("%"));
+    ui.add(egui::Slider::new(value, 0..=100).text(tr("3D depth").as_ref()).suffix("%"));
 }
 
 fn language(ui: &mut Ui, value: &mut Language) {
-    egui::ComboBox::from_label("Console language").selected_text(value.name()).show_ui(ui, |ui| {
+    egui::ComboBox::from_label(tr("Console language").as_ref()).selected_text(tr(value.name()).as_ref()).show_ui(ui, |ui| {
         for language in Language::ALL {
-            ui.selectable_value(value, language, language.name());
+            ui.selectable_value(value, language, tr(language.name()).as_ref());
         }
     });
 }
 
 fn code(ui: &mut Ui, recompiled: &mut bool) {
-    ui.radio_value(recompiled, true, "Native C when recompiled");
-    ui.radio_value(recompiled, false, "Interpreter");
+    ui.radio_value(recompiled, true, tr("Native C when recompiled").as_ref());
+    ui.radio_value(recompiled, false, tr("Interpreter").as_ref());
 }
 
 /// Where the finger on the DualSense's touchpad aims on the bottom screen, in
@@ -3661,21 +3725,21 @@ fn mp_coop_options(ui: &mut Ui, settings: &mut Settings) {
     theme::section(ui, "Companions & HUD");
     theme::toggle_row(ui, "Companion nametags", &mut settings.show_nametags)
         .response
-        .on_hover_text("Show each companion's nickname above their head (never on your own Link).");
+        .on_hover_text(tr("Show each companion's nickname above their head (never on your own Link).").as_ref());
     if settings.show_nametags {
         theme::choice_row(ui, "Nametag size", &mut settings.nametag_size, &options(&NametagSize::ALL, NametagSize::name))
             .response
-            .on_hover_text("Scale of the companion nametag above their head.");
+            .on_hover_text(tr("Scale of the companion nametag above their head.").as_ref());
     }
     theme::toggle_row(ui, "Off-screen pointers", &mut settings.show_offscreen_pointers)
         .response
-        .on_hover_text("Show a directional edge pointer with the companion's Link head icon when they are off-screen in the same room.");
+        .on_hover_text(tr("Show a directional edge pointer with the companion's Link head icon when they are off-screen in the same room.").as_ref());
     theme::toggle_row(ui, "Companion bomb damage", &mut settings.bomb_friendly_fire)
         .response
-        .on_hover_text("Allow companion bomb explosions to damage and knock back your Link.");
+        .on_hover_text(tr("Allow companion bomb explosions to damage and knock back your Link.").as_ref());
     theme::toggle_row(ui, "Auto-join boss arenas", &mut settings.auto_join_boss)
         .response
-        .on_hover_text("Automatically warp into a boss arena when a companion starts a boss fight.");
+        .on_hover_text(tr("Automatically warp into a boss arena when a companion starts a boss fight.").as_ref());
 }
 
 /// A line a GameOverlay keeps over the game, in the bottom right corner.
@@ -3701,19 +3765,19 @@ fn idle(games: impl Iterator<Item = Wanted>, jobs: &[Job], waiting: &[Wanted]) -
 fn progress_text(job: &Job) -> String {
     let stage = job.stage();
     let text = match &stage {
-        Stage::Downloading(arrived) => format!("Downloading compiler {:.0}%", arrived * 100.0),
-        Stage::Generating => "Reading the game's code".to_owned(),
-        Stage::Compiling { done, total } => format!("Compiling {done} / {total}"),
-        Stage::Installing => "Linking".to_owned(),
-        Stage::Done => "Done".to_owned(),
-        Stage::Failed(error) => format!("Failed: {error}"),
+        Stage::Downloading(arrived) => tf("Downloading compiler {}%", &[&format!("{:.0}", arrived * 100.0)]),
+        Stage::Generating => tr("Reading the game's code").into_owned(),
+        Stage::Compiling { done, total } => tf("Compiling {} / {}", &[done, total]),
+        Stage::Installing => tr("Linking").into_owned(),
+        Stage::Done => tr("Done").into_owned(),
+        Stage::Failed(error) => tf("Failed: {}", &[&tr(&error)]),
     };
     let seconds = job.elapsed().as_secs();
     let (cached, eta) = job.progress_detail();
-    let reused = if cached > 0 { format!("  ·  {cached} reused") } else { String::new() };
+    let reused = if cached > 0 { format!("  ·  {}", tf("{} reused", &[&cached])) } else { String::new() };
     let time = eta.map_or_else(
         || format!("{}:{:02}", seconds / 60, seconds % 60),
-        |s| format!("~{}:{:02} left", s / 60, s % 60),
+        |s| tf("~{} left", &[&format!("{}:{:02}", s / 60, s % 60)]),
     );
     format!("{text}{reused}  ·  {time}")
 }
@@ -3819,6 +3883,44 @@ mod tests {
     }
 
     #[test]
+    fn translated_settings_fit_a_short_screen_and_search_works() {
+        struct ResetLang;
+        impl Drop for ResetLang {
+            fn drop(&mut self) {
+                crate::i18n::set(crate::i18n::Lang::English);
+            }
+        }
+        let _guard = ResetLang;
+        let ctx = egui::Context::default();
+        theme::install(&ctx, crate::gui::system_fonts());
+        let mut settings = Settings::default();
+        for lang in crate::i18n::Lang::ALL {
+            crate::i18n::set(lang);
+            let mut menus = Menus { library_drawer_open: true, ..Menus::default() };
+            run(&ctx, short_screen(), 2, |ui| {
+                menus.library(ui, &Library::default(), &settings, &[], &[]);
+            });
+            assert!(short_screen().contains_rect(area(&ctx, "library_drawer_modal")), "{lang:?}");
+            menus.compiler_offer = Some(Vec::new());
+            run(&ctx, short_screen(), 3, |ui| {
+                menus.compiler_offer(ui.ctx());
+            });
+            assert!(short_screen().contains_rect(area(&ctx, "Compiler Needed")), "{lang:?}");
+            for tab in SettingsTab::ALL {
+                let mut menus = Menus { settings_open: true, settings_tab: tab, ..Menus::default() };
+                run(&ctx, short_screen(), 2, |ui| {
+                    menus.settings(ui.ctx(), &mut settings, false);
+                });
+                let window = area(&ctx, "settings");
+                assert!(short_screen().contains_rect(window), "{lang:?} {tab:?}: {window:?}");
+            }
+        }
+        crate::i18n::set(crate::i18n::Lang::French);
+        assert!(tab_matches("vidéo", SettingsTab::Video) || tab_matches("affichage", SettingsTab::Video));
+        assert!(tab_matches("dualsense", SettingsTab::Input));
+    }
+
+    #[test]
     fn searching_the_settings_finds_pages_by_their_words() {
         let ctx = context();
         let mut settings = Settings::default();
@@ -3842,6 +3944,25 @@ mod tests {
         let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
         let panel = egui::Frame::NONE.inner_margin(8.0);
         ctx.run_ui(input, |ui| drop(panel.show(ui, |ui| row(ui)))).drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn interface_language_cycles_live_without_changing_the_console() {
+        use crate::i18n::{self, UiLanguage};
+        let ctx = context();
+        let mut settings = Settings::default();
+        let console = settings.language;
+        for &language in UiLanguage::ALL[1..].iter().chain([&UiLanguage::Auto]) {
+            frame_of_a_row(&ctx, false, |ui| { interface_language(ui, &mut settings); });
+            frame_of_a_row(&ctx, true, |ui| { interface_language(ui, &mut settings); });
+            assert_eq!(settings.ui_language, language);
+            assert_eq!(i18n::current(), language.resolve());
+            assert_eq!(settings.language, console);
+            let restored: Settings = toml::from_str(&toml::to_string(&settings).unwrap()).unwrap();
+            assert_eq!(restored.ui_language, language);
+            assert!(tab_matches(&tr("Interface language").to_lowercase(), SettingsTab::General));
+        }
+        i18n::set(i18n::Lang::English);
     }
 
     #[test]

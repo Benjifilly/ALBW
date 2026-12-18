@@ -21,6 +21,7 @@ mod cli;
 mod dualsense;
 mod gamepad;
 mod gui;
+mod i18n;
 mod input;
 mod library;
 mod menus;
@@ -38,6 +39,7 @@ mod theme;
 mod zig;
 mod update;
 
+use crate::i18n::{tf, tr};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -118,7 +120,7 @@ impl ActiveOverlay {
         match self {
             ActiveOverlay::Albw(albw) => albw.essentials_ui_in_modal(ui, memory),
             ActiveOverlay::Custom(_) => {
-                ui.label("ALBW Essentials is unavailable with a custom overlay.");
+                ui.label(tr("ALBW Essentials is unavailable with a custom overlay.").as_ref());
             }
         }
     }
@@ -160,6 +162,7 @@ fn run_inner(linked: Option<Linked>, overlay_choice: OverlayChoice) {
         seed_player(player);
     }
     let mut settings = Settings::load();
+    i18n::set(settings.ui_language.resolve());
     if settings.games.is_none() {
         if let Some(default_roms) = default_rom_folder() {
             settings.games = Some(default_roms);
@@ -355,16 +358,16 @@ fn albw_save_status(data: &Path) -> String {
     let has_common = target.join("SaveCommon.bin").is_file();
     if marker.is_file() {
         if has_common || slots > 0 {
-            format!("Migrated from Azahar ({slots} slot(s){})", if has_common { " + SaveCommon.bin" } else { "" })
+            tf("Migrated from Azahar · Slots: {}{}", &[&slots, &if has_common { " + SaveCommon.bin" } else { "" }])
         } else {
-            "Azahar migration marker present".to_owned()
+            tr("Azahar migration marker present").into_owned()
         }
     } else if has_common || slots > 0 {
-        format!("Local ALBW save ({slots} slot(s)); Azahar import available")
+        tf("Local slots: {} · Azahar import available", &[&slots])
     } else if find_azahar_albw_save().is_some() {
-        "Azahar ALBW EUR save detected (ready to import)".to_owned()
+        tr("Azahar ALBW EUR save detected (ready to import)").into_owned()
     } else {
-        "No ALBW EUR save yet (user/savedata/00040000000EC400)".to_owned()
+        tr("No ALBW EUR save yet (user/savedata/00040000000EC400)").into_owned()
     }
 }
 
@@ -467,11 +470,11 @@ fn import_azahar_albw_save_from(data: &Path, explicit_source: Option<&Path>, for
     let source = match explicit_source {
         Some(path) => {
             if valid_albw_save_mtime(path).is_none() {
-                return Err(format!("No ALBW EUR save files found in {}", path.display()));
+                return Err(tf("No ALBW EUR save in {}", &[&path.display()]));
             }
             path.to_path_buf()
         }
-        None => find_azahar_albw_save().ok_or_else(|| "No Azahar or Citra ALBW EUR save folder found.".to_owned())?,
+        None => find_azahar_albw_save().ok_or_else(|| tr("No Azahar or Citra ALBW EUR save folder found.").into_owned())?,
     };
     if let (Ok(src_can), Ok(dst_can)) = (std::fs::canonicalize(&source), std::fs::canonicalize(&target)) {
         if src_can == dst_can {
@@ -482,7 +485,7 @@ fn import_azahar_albw_save_from(data: &Path, explicit_source: Option<&Path>, for
     let backup = savedata.join("00040000000EC400.pre_azahar_bak");
     if target.is_dir() && !backup.exists() {
         copy_dir(&target, &backup)
-            .map_err(|error| format!("could not back up existing ALBW save to {}: {error}", backup.display()))?;
+            .map_err(|error| tf("Backup failed · {} ({})", &[&backup.display(), &error]))?;
     }
 
     if target.is_dir() {
@@ -498,9 +501,9 @@ fn import_azahar_albw_save_from(data: &Path, explicit_source: Option<&Path>, for
     }
 
     copy_dir(&source, &target)
-        .map_err(|error| format!("could not copy Azahar ALBW save to {}: {error}", target.display()))?;
+        .map_err(|error| tf("Cannot copy {} ({})", &[&target.display(), &error]))?;
     std::fs::write(&marker, format!("source={}\n", source.display()))
-        .map_err(|error| format!("could not write Azahar migration marker {}: {error}", marker.display()))?;
+        .map_err(|error| tf("Cannot write {} ({})", &[&marker.display(), &error]))?;
     Ok(target)
 }
 
@@ -561,7 +564,7 @@ fn albw_icon(library: &Library) -> Option<&Vec<u8>> {
 fn window_name() -> String {
     match settings::player() {
         1 => theme::APP_NAME.to_owned(),
-        player => format!("{} · Player {player}", theme::APP_NAME),
+        player => tf("{} · Player {}", &[&theme::APP_NAME, &player]),
     }
 }
 
@@ -616,13 +619,13 @@ fn seed_player(player: u32) {
 fn ago(time: std::time::SystemTime) -> String {
     let seconds = time.elapsed().map_or(0, |elapsed| elapsed.as_secs());
     match seconds {
-        0..60 => "saved just now".into(),
-        60..120 => "saved a minute ago".into(),
-        120..3600 => format!("saved {} minutes ago", seconds / 60),
-        3600..7200 => "saved an hour ago".into(),
-        7200..86400 => format!("saved {} hours ago", seconds / 3600),
-        86400..172800 => "saved yesterday".into(),
-        _ => format!("saved {} days ago", seconds / 86400),
+        0..60 => tr("saved just now").into_owned(),
+        60..120 => tr("saved a minute ago").into_owned(),
+        120..3600 => tf("{} min ago", &[&(seconds / 60)]),
+        3600..7200 => tr("saved an hour ago").into_owned(),
+        7200..86400 => tf("{} h ago", &[&(seconds / 3600)]),
+        86400..172800 => tr("saved yesterday").into_owned(),
+        _ => tf("{} d ago", &[&(seconds / 86400)]),
     }
 }
 
@@ -974,9 +977,7 @@ fn skips_showing(playing: bool, behind: bool, waits: bool, skipped: u32) -> bool
 }
 
 /// what the player is told when the 3D can't be drawn on the GPU.
-const GPU_FALLBACK: &str = "The 3D can't be drawn on the GPU, as Vulkan isn't working on this computer, so it's drawn in software. \
-Games run much slower that way, and texture packs are left out. Updating the graphics driver usually fixes it; the log says \
-what went wrong. To draw in software without this message, turn off \"Draw the 3D on the GPU\" in Settings, Graphics.";
+const GPU_FALLBACK: &str = "Vulkan unavailable. Software rendering is slower and disables texture packs. Update your graphics driver or turn off Hardware rasterizer in Video.";
 
 impl ApplicationHandler for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
@@ -1340,12 +1341,9 @@ impl App {
         }
         // both can be so, and the GPU's is what explains a slow game
         let notes: Vec<String> = [
-            in_software.then(|| GPU_FALLBACK.to_owned()),
+            in_software.then(|| tr(GPU_FALLBACK).into_owned()),
             outdated.then(|| {
-                format!(
-                    "{} was recompiled by an older version of ALBW. Recompile it again from the library to get the newest improvements.",
-                    game.name
-                )
+                tf("{} was built with an older ALBW. Recompile from the library to update.", &[&game.name])
             }),
         ]
         .into_iter()
@@ -1698,7 +1696,7 @@ impl App {
     }
 
     fn companion_hud_view(&self) -> Option<(zakuro_gpu::Viewport, Vec<albw_cam::CompanionHudMarker>)> {
-        if self.game.is_none() || self.menus.over_game() || self.companion_hud.is_empty() {
+        if self.game.is_none() || self.menus.over_game() || (self.companion_hud.is_empty() && !self.menus.life_hud.active()) {
             return None;
         }
         let size = self.window.as_ref()?.inner_size();
@@ -1773,7 +1771,13 @@ impl App {
         let packs_before = self.active.texture_packs;
         let old_colour = self.active.link_colour;
         let old_solo = self.active.solo_tunic;
+        let language_changed = self.settings.ui_language != self.active.ui_language;
         self.active = self.effective_settings(self.program_id());
+        if language_changed {
+            i18n::set(self.active.ui_language.resolve());
+            self.menus.azahar_save_status = self.data_dir.as_deref().map(albw_save_status);
+            self.updates.refresh_language();
+        }
         let changed_colour = old_colour != self.active.link_colour;
         if changed_colour || old_solo != self.active.solo_tunic {
             self.preview.outfit(changed_colour);
@@ -1804,21 +1808,21 @@ impl App {
     fn coop_note(&mut self) -> Option<String> {
         let game = self.game.as_mut().filter(|game| game.system.title.as_ref().is_some_and(|title| title.program_id() == ALBW_EUR_PROGRAM_ID))?;
         if game.system.recompiled.is_none() {
-            return Some("The others' Links show with the recompiled game. Recompile it from the library.".to_owned());
+            return Some(tr("The others' Links show with the recompiled game. Recompile it from the library.").into_owned());
         }
         let hook = albw_native::read_u32(&mut game.system.memory, albw_native::SCRATCH_HOOK_VERSION).unwrap_or(0);
         if hook != 0 && hook < albw_coop::HOOK_COOP {
-            return Some("This game was recompiled before co-op. Recompile it again from the library for the others' Links to show.".to_owned());
+            return Some(tr("This game was recompiled before co-op. Recompile it again from the library for the others' Links to show.").into_owned());
         }
         if (0..albw_coop::SLOTS).any(|slot| albw_coop::Coop::slot_status(&mut game.system.memory, slot) == Some(3)) {
-            return Some("The game could not build another Link here. It tries again in the next room.".to_owned());
+            return Some(tr("The game could not build another Link here. It tries again in the next room.").into_owned());
         }
         if (0..albw_coop::SLOTS).any(|slot| (5..=7).contains(&albw_coop::held_status(&mut game.system.memory, slot)[0])) {
-            return Some("The game could not build the sword for another Link here. It tries again in the next room.".to_owned());
+            return Some(tr("The game could not build the sword for another Link here. It tries again in the next room.").into_owned());
         }
         let in_game = albw_native::AlbwSnapshot::read(&mut game.system.memory).in_game;
         if in_game && (self.room.is_some() || self.settings.solo_tunic) && !self.settings.link_colour.from_game() && !self.coop.dyes_ready() {
-            return Some("The dyes could not be made in this game yet, so the tunics that are not the game's show green.".to_owned());
+            return Some(tr("The dyes could not be made in this game yet, so the tunics that are not the game's show green.").into_owned());
         }
         None
     }
@@ -2003,9 +2007,9 @@ impl App {
             Some(tools) if self.download_compiler && zig::download_size().is_some() && zig::can_download() => return Some(Toolchain::Download(tools)),
             Some(_) if zig::download_size().is_some() && zig::can_download() => self.menus.compiler_offer = Some(games.to_vec()),
             Some(_) if zig::download_size().is_some() => {
-                self.menus.message = Some(format!("Recompiling needs a C compiler, gcc or clang, or curl or wget for ALBW to download one: {error}."));
+                self.menus.message = Some(tf("Install GCC or Clang, or use curl or wget to download Zig. {}", &[&error]));
             }
-            _ => self.menus.message = Some(format!("Recompiling needs a C compiler: {error}.")),
+            _ => self.menus.message = Some(tf("C compiler required ({})", &[&error])),
         }
         None
     }
@@ -2087,17 +2091,17 @@ impl App {
                     if let (true, Some(game), Some(path)) = (playing, self.game.as_mut(), installed) {
                         // from here on the game runs on the new code, no reset needed
                         match zakuro_core::loader::swap_recompiled(&mut game.system, &path) {
-                            Ok(()) => self.menus.message = Some(format!("{name} is recompiled, and it runs on the new code now.")),
+                            Ok(()) => self.menus.message = Some(tf("{} now runs the recompiled code.", &[&name])),
                             Err(error) => {
                                 log::warn!("could not switch {name} to its new code, {error}");
-                                self.menus.message = Some(format!("{name} is recompiled. Reset it from the menu, Esc, to run it on the new code."));
+                                self.menus.message = Some(tf("{} recompiled. Reset from the menu (Esc) to apply.", &[&name]));
                             }
                         }
                     }
                 }
                 // others can fail before anyone reads this, in a long line
                 Stage::Failed(error) if error != "cancelled" => {
-                    let failed = format!("Recompiling {name} failed, {error}");
+                    let failed = tf("Recompilation failed for {} ({})", &[&name, &tr(&error)]);
                     self.menus.message = Some(self.menus.message.take().map_or(failed.clone(), |earlier| format!("{earlier}\n\n{failed}")));
                 }
                 _ => {}
@@ -2123,7 +2127,7 @@ impl App {
                     let made = std::fs::create_dir_all(folder.join("romfs")).and_then(|()| std::fs::create_dir_all(folder.join("textures")));
                     match made {
                         Ok(()) => show_folder(&folder),
-                        Err(error) => self.menus.message = Some(format!("The mods folder can't be made: {error}")),
+                        Err(error) => self.menus.message = Some(tf("Cannot create {} ({})", &[&tr("Mods"), &error])),
                     }
                 }
             }
@@ -2135,7 +2139,7 @@ impl App {
             }
             Action::CancelWaiting => self.waiting.clear(),
             Action::ChooseFolder => {
-                if let Some(folder) = rfd::FileDialog::new().set_title("Where your games are").pick_folder() {
+                if let Some(folder) = rfd::FileDialog::new().set_title(tr("Where your games are").into_owned()).pick_folder() {
                     self.settings.games = Some(folder.clone());
                     self.settings.save();
                     self.library.scan(&folder);
@@ -2156,7 +2160,7 @@ impl App {
             }
             Action::JoinPlayer(mac) => self.join_player(mac),
             Action::JoinBoss(arena) => {
-                let boss = albw_enemy::boss_name(arena.boss_kind).unwrap_or("Boss").to_owned();
+                let boss = albw_enemy::boss_name(arena.boss_kind).map(str::to_owned).unwrap_or_else(|| tr("Boss").into_owned());
                 self.join_boss_arena(arena, &boss);
             }
             Action::DismissBoss(arena) => {
@@ -2172,8 +2176,8 @@ impl App {
             }
             Action::ChooseCameraPicture => {
                 let picked = rfd::FileDialog::new()
-                    .set_title("A picture for the cameras")
-                    .add_filter("Pictures", &["png", "jpg", "jpeg", "webp", "bmp"])
+                    .set_title(tr("A picture for the cameras").into_owned())
+                    .add_filter(tr("Pictures").into_owned(), &["png", "jpg", "jpeg", "webp", "bmp"])
                     .pick_file();
                 if let Some(file) = picked {
                     self.settings.camera = CameraSource::Picture;
@@ -2183,8 +2187,8 @@ impl App {
             }
             Action::ChooseBackground => {
                 let picked = rfd::FileDialog::new()
-                    .set_title("A picture for the library")
-                    .add_filter("Pictures", &["png", "jpg", "jpeg", "webp", "bmp"])
+                    .set_title(tr("A picture for the library").into_owned())
+                    .add_filter(tr("Pictures").into_owned(), &["png", "jpg", "jpeg", "webp", "bmp"])
                     .pick_file();
                 if let Some(file) = picked {
                     self.settings.background = Some(file);
@@ -2214,7 +2218,7 @@ impl App {
             Action::CopyReport => {
                 if let (Some(game), Some(gui)) = (&self.game, &self.gui) {
                     gui.ctx.copy_text(report::text(&game.name, &game.system));
-                    self.menus.message = Some("The game's details and the end of the log are copied. Paste them in your report and fill in what happens.".into());
+                    self.menus.message = Some(tr("The game's details and the end of the log are copied. Paste them in your report and fill in what happens.").into_owned());
                 }
             }
             Action::Cheat(index, on) => {
@@ -2238,11 +2242,11 @@ impl App {
             Action::AddCheat(name, code) => {
                 let lines: Vec<String> = code.lines().map(str::trim).filter(|line| !line.is_empty()).map(str::to_owned).collect();
                 if lines.iter().any(|line| !zakuro_core::cheats::is_code(line)) {
-                    self.menus.message = Some("Some of those lines aren't codes like 00000000 00000000, the cheat skips them.".into());
+                    self.menus.message = Some(tr("Some of those lines aren't codes like 00000000 00000000, the cheat skips them.").into_owned());
                 }
                 if let Some(game) = &mut self.game {
                     let name = match name.trim() {
-                        "" => format!("Cheat {}", game.system.cheats.len() + 1),
+                        "" => tf("Cheat {}", &[&(game.system.cheats.len() + 1)]),
                         name => name.to_owned(),
                     };
                     let mut cheat = zakuro_core::cheats::Cheat::new(&name, lines, Vec::new());
@@ -2262,7 +2266,7 @@ impl App {
                 if let Some(folder) = self.cheats_path().and_then(|path| path.parent().map(Path::to_owned)) {
                     match std::fs::create_dir_all(&folder) {
                         Ok(()) => show_folder(&folder),
-                        Err(error) => self.menus.message = Some(format!("The cheats folder can't be made: {error}")),
+                        Err(error) => self.menus.message = Some(tf("Cannot create {} ({})", &[&tr("Cheats folder"), &error])),
                     }
                 }
             }
@@ -2301,26 +2305,26 @@ impl App {
             }
             Action::ExportConfig => {
                 if let Some(path) = rfd::FileDialog::new()
-                    .set_title("Export ALBW settings")
-                    .add_filter("ALBW settings", &["toml"])
+                    .set_title(tr("Export ALBW settings").into_owned())
+                    .add_filter(tr("ALBW settings").into_owned(), &["toml"])
                     .set_file_name("fresc-settings.toml")
                     .save_file()
                 {
                     match self.settings.to_toml().and_then(|text| std::fs::write(&path, text).map_err(|error| error.to_string())) {
                         Ok(()) => {
                             let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string());
-                            self.menus.toast = Some((format!("Exported {name}"), Instant::now()));
+                            self.menus.toast = Some((tf("Exported {}", &[&name]), Instant::now()));
                         }
                         Err(error) => {
-                            self.menus.message = Some(format!("Could not export config: {error}"));
+                            self.menus.message = Some(tf("Export failed ({})", &[&error]));
                         }
                     }
                 }
             }
             Action::ImportConfig => {
                 if let Some(path) = rfd::FileDialog::new()
-                    .set_title("Import ALBW settings")
-                    .add_filter("ALBW settings", &["toml"])
+                    .set_title(tr("Import ALBW settings").into_owned())
+                    .add_filter(tr("ALBW settings").into_owned(), &["toml"])
                     .pick_file()
                 {
                     let parsed = std::fs::read_to_string(&path)
@@ -2343,10 +2347,10 @@ impl App {
                                 }
                             }
                             let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string());
-                            self.menus.toast = Some((format!("Imported {name}"), Instant::now()));
+                            self.menus.toast = Some((tf("Imported {}", &[&name]), Instant::now()));
                         }
                         Err(error) => {
-                            self.menus.message = Some(format!("Could not import config: {error}"));
+                            self.menus.message = Some(tf("Import failed ({})", &[&error]));
                         }
                     }
                 }
@@ -2357,14 +2361,14 @@ impl App {
                     Some(dir) => match import_azahar_albw_save(&dir, true) {
                         Ok(target) => {
                             self.menus.azahar_save_status = Some(albw_save_status(&dir));
-                            self.menus.toast = Some((format!("Azahar save imported to {}", target.display()), Instant::now()));
+                            self.menus.toast = Some((tf("Azahar save imported to {}", &[&target.display()]), Instant::now()));
                         }
                         Err(error) => {
                             self.menus.message = Some(error);
                         }
                     },
                     None => {
-                        self.menus.message = Some("Could not determine data directory for ALBW saves.".into());
+                        self.menus.message = Some(tr("Could not determine data directory for ALBW saves.").into_owned());
                     }
                 }
             }
@@ -2375,7 +2379,7 @@ impl App {
                     let folder = if albw.is_dir() { albw } else { dir.join("user").join("savedata") };
                     match std::fs::create_dir_all(&folder) {
                         Ok(()) => show_folder(&folder),
-                        Err(error) => self.menus.message = Some(format!("The save folder can't be made: {error}")),
+                        Err(error) => self.menus.message = Some(tf("Cannot create {} ({})", &[&tr("Save data"), &error])),
                     }
                 }
             }
@@ -2390,11 +2394,11 @@ impl App {
                 if self.pack_copy.is_some() {
                     return;
                 }
-                if let Some(from) = rfd::FileDialog::new().set_title("Choose a texture pack folder").pick_folder() {
+                if let Some(from) = rfd::FileDialog::new().set_title(tr("Choose a texture pack folder").into_owned()).pick_folder() {
                     let textures = zakuro_core::mods::textures(&data_dir, program_id);
                     match std::fs::create_dir_all(&textures) {
                         Ok(()) => self.pack_copy = Some(packs::copy_in(from, textures)),
-                        Err(error) => self.menus.message = Some(format!("The textures folder can't be made: {error}")),
+                        Err(error) => self.menus.message = Some(tf("Cannot create {} ({})", &[&"textures", &error])),
                     }
                 }
             }
@@ -2403,7 +2407,7 @@ impl App {
                     let folder = zakuro_core::mods::textures(data_dir, program_id);
                     match std::fs::create_dir_all(&folder) {
                         Ok(()) => show_folder(&folder),
-                        Err(error) => self.menus.message = Some(format!("The textures folder can't be made: {error}")),
+                        Err(error) => self.menus.message = Some(tf("Cannot create {} ({})", &[&"textures", &error])),
                     }
                 }
             }
@@ -2462,9 +2466,9 @@ impl App {
                         let drawn = game.system.gpu.set_texture_pack(pack);
                         self.preview.textures();
                         let notice = match (pictures, drawn) {
-                            (0, _) => "Texture packs off".to_owned(),
-                            (_, true) => format!("Texture packs applied  ·  {} textures", packs::count(pictures)),
-                            (_, false) => "Texture packs need Vulkan and the hardware rasterizer".to_owned(),
+                            (0, _) => tr("Texture packs off").into_owned(),
+                            (_, true) => tf("Textures applied: {}", &[&packs::count(pictures)]),
+                            (_, false) => tr("Texture packs need Vulkan and the hardware rasterizer").into_owned(),
                         };
                         self.menus.toast = Some((notice, Instant::now()));
                     }
@@ -2488,12 +2492,12 @@ impl App {
             self.menus.packs.rescan();
             match result {
                 Ok(name) => {
-                    self.menus.toast = Some((format!("Added {name}"), Instant::now()));
+                    self.menus.toast = Some((tf("Added {}", &[&name]), Instant::now()));
                     if self.game.is_some() {
                         self.apply_texture_packs();
                     }
                 }
-                Err(error) => self.menus.message = Some(format!("The texture pack could not be added: {error}.")),
+                Err(error) => self.menus.message = Some(tf("Cannot add pack ({})", &[&tr(&error)])),
             }
         }
         self.menus.packs.applying = self.pack_loading.is_some();
@@ -2528,8 +2532,8 @@ impl App {
             let farewell = room.farewell();
             self.leave_room();
             self.menus.message = Some(match farewell {
-                Some(_) => "The host showed you out of the room.".into(),
-                None => "The room closed, or the connection to it was lost.".into(),
+                Some(_) => tr("The host showed you out of the room.").into_owned(),
+                None => tr("The room closed, or the connection to it was lost.").into_owned(),
             });
         }
         self.download_play();
@@ -2746,10 +2750,9 @@ impl App {
             let companions = if room_open { self.coop.companions() } else { Vec::new() };
             self.map.frame(&mut game.system.memory, scene, here, snap.event_busy, (room_open || self.settings.solo_tunic).then_some(self.settings.link_colour), &companions);
             self.companion_hud.clear();
+            self.menus.life_hud.observe_scene(&snap, game.system.lcd_force_black);
             if room_open
-                && snap.in_game
-                && !snap.scene_pending
-                && !snap.event_busy
+                && !self.menus.life_hud.hidden()
                 && (self.settings.show_nametags || self.settings.show_offscreen_pointers)
             {
                 let same_room = self.coop.same_room_companions(snap.course, snap.stage);
@@ -2766,8 +2769,8 @@ impl App {
                                 .find(|(id, _)| *id == comp.mac)
                                 .map(|(_, n)| n.trim())
                                 .filter(|n| !n.is_empty())
-                                .unwrap_or("Companion")
-                                .to_owned();
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| tr("Companion").into_owned());
                             if let Some(marker) = cam.project_companion(
                                 comp.pos,
                                 comp.merged,
@@ -2789,16 +2792,19 @@ impl App {
                 albw.follow_player(&mut game.system.memory, target);
             }
             let names: Vec<(Mac, String)> = self.room.as_ref().map(|room| room.members().into_iter().map(|member| (member.mac, member.nickname)).collect()).unwrap_or_default();
-            let name = |mac: Mac| names.iter().find(|(id, _)| *id == mac).map_or_else(|| "A companion".to_owned(), |(_, name)| name.clone());
-            self.menus.life_hud.update(self.coop.life_view(), self.coop.take_life_notices(), &name);
+            let name = |mac: Mac| names.iter().find(|(id, _)| *id == mac).map_or_else(|| tr("A companion").into_owned(), |(_, name)| name.clone());
+            let life_view = self.coop.life_view();
+            let watch = room_open && life_view.0 == Life::Fallen && !life_view.2.is_empty() && self.coop.supports_spectating(&snap);
+            albw_life::sync_continue_label(&mut game.system.memory, &snap, watch);
+            self.menus.life_hud.update(life_view, self.coop.take_life_notices(), &name);
             if let Some(invite) = self.coop.boss_invite(&snap) {
                 let peer_name = name(invite.peer);
-                let boss_name = albw_enemy::boss_name(invite.arena.boss_kind).unwrap_or("Boss").to_owned();
+                let boss_name = albw_enemy::boss_name(invite.arena.boss_kind).map(str::to_owned).unwrap_or_else(|| tr("Boss").into_owned());
                 let course_name = albw_native::course_name(invite.arena.course).to_owned();
                 if self.settings.auto_join_boss && self.coop.should_auto_join_boss(invite.arena) {
                     if let Some(ActiveOverlay::Albw(albw)) = self.overlay.as_mut() {
                         if albw.warp_to(&mut game.system.memory, invite.arena.course, invite.arena.stage, invite.arena.entrance, None).is_ok() {
-                            self.menus.toast = Some((format!("Joining {peer_name} against {boss_name}"), Instant::now()));
+                            self.menus.toast = Some((tf("Joining {} against {}", &[&peer_name, &boss_name]), Instant::now()));
                         }
                     }
                     self.menus.boss_banner = None;
@@ -2859,7 +2865,7 @@ impl App {
                 if !errors.is_empty() {
                     log::error!("{errors}");
                 }
-                let message = format!("The game stopped on a fault. {errors}");
+                let message = tf("Game stopped unexpectedly. {}", &[&errors]);
                 self.menus.report = Some((message.clone(), report::text(&game.name, &game.system)));
                 self.menus.message = Some(message);
                 self.back_to_library();
@@ -2936,16 +2942,16 @@ impl App {
     fn join_player(&mut self, mac: [u8; 6]) {
         let name = self.room.as_ref().and_then(|room| room.members().into_iter().find(|member| member.mac == mac)).map(|member| member.nickname).unwrap_or_default();
         let Some(target) = self.coop.whereabouts(mac) else {
-            self.menus.toast = Some((format!("{name}'s Link is not in the game"), Instant::now()));
+            self.menus.toast = Some((tf("{} is not in the game", &[&name]), Instant::now()));
             return;
         };
         let (Some(game), Some(ActiveOverlay::Albw(overlay))) = (self.game.as_mut(), self.overlay.as_mut()) else { return };
         match overlay.join_player(&mut game.system.memory, target, &name) {
             Ok(()) => {
                 self.menus.multiplayer_open = false;
-                self.menus.toast = Some((format!("Warping to {name}"), Instant::now()));
+                self.menus.toast = Some((tf("Warping to {}", &[&name]), Instant::now()));
             }
-            Err(why) => self.menus.toast = Some((why.to_owned(), Instant::now())),
+            Err(why) => self.menus.toast = Some((tr(why).into_owned(), Instant::now())),
         }
     }
 
@@ -2954,17 +2960,17 @@ impl App {
         match albw.warp_to(&mut game.system.memory, arena.course, arena.stage, arena.entrance, None) {
             Ok(()) => {
                 self.menus.boss_banner = None;
-                self.menus.toast = Some((format!("Joining battle against {boss_name}"), Instant::now()));
+                self.menus.toast = Some((tf("Joining battle against {}", &[&boss_name]), Instant::now()));
             }
             Err(why) => {
-                self.menus.toast = Some((why.to_owned(), Instant::now()));
+                self.menus.toast = Some((tr(why).into_owned(), Instant::now()));
             }
         }
     }
 
     fn host_room(&mut self) {
         let name = match self.settings.room_name.trim() {
-            "" => format!("{}'s room", self.nickname()),
+            "" => tf("{}'s room", &[&self.nickname()]),
             name => name.to_owned(),
         };
         let password = self.menus.room_password.clone();
@@ -2980,7 +2986,7 @@ impl App {
                     self.room_server = None;
                 }
             }
-            Err(error) => self.menus.message = Some(format!("The room could not be opened on port {}, {error}", self.settings.room_port)),
+            Err(error) => self.menus.message = Some(tf("Cannot host on port {} ({})", &[&self.settings.room_port, &error])),
         }
     }
 
@@ -2994,7 +3000,7 @@ impl App {
                 self.room = Some(room);
                 self.link_room();
             }
-            Err(error) => self.menus.message = Some(format!("Could not join the room, {error}.")),
+            Err(error) => self.menus.message = Some(tf("Cannot join room ({})", &[&error])),
         }
     }
 
@@ -3023,7 +3029,7 @@ impl App {
                 let own = self.dlp_own.take();
                 let path = match child {
                     Some(child) => self.keep_child(&child),
-                    None => own.ok_or_else(|| "the game to download went missing".to_owned()),
+                    None => own.ok_or_else(|| tr("the game to download went missing").into_owned()),
                 };
                 let started = path.and_then(|path| {
                     self.wireless_reboot = Some(reboot);
@@ -3031,12 +3037,12 @@ impl App {
                 });
                 if let Err(error) = started {
                     self.wireless_reboot = None;
-                    self.menus.message = Some(format!("Download Play could not start the game, {error}."));
+                    self.menus.message = Some(tf("Download Play failed ({})", &[&error]));
                 }
             }
             Some(zakuro_core::download_play::Phase::Failed(why)) => {
                 self.dlp_own = None;
-                self.menus.message = Some(format!("Download Play stopped, {why}."));
+                self.menus.message = Some(tf("Download Play stopped ({})", &[&why]));
             }
             _ => {}
         }
@@ -3055,7 +3061,7 @@ impl App {
 
     /// keeps a child the host sent, for it to run from.
     fn keep_child(&self, child: &[u8]) -> Result<PathBuf, String> {
-        let cia = zakuro_fs::Cia::read(child).map_err(|_| "the host sent something that isn't a game".to_owned())?;
+        let cia = zakuro_fs::Cia::read(child).map_err(|_| tr("the host sent something that isn't a game").into_owned())?;
         let folder = self.data_dir.clone().unwrap_or_else(std::env::temp_dir).join("dlp");
         let path = folder.join(format!("{:016X}.cia", cia.title_id));
         std::fs::create_dir_all(&folder).and_then(|()| std::fs::write(&path, child)).map_err(|error| error.to_string())?;
@@ -3085,9 +3091,9 @@ impl App {
         match saved {
             Ok(()) => {
                 log::info!("saved the state to {} in {:?}", path.display(), started.elapsed());
-                self.menus.toast = Some((format!("Saved to slot {slot}"), Instant::now()));
+                self.menus.toast = Some((tf("Saved to slot {}", &[&slot]), Instant::now()));
             }
-            Err(error) => self.menus.message = Some(format!("The state could not be saved, {error}")),
+            Err(error) => self.menus.message = Some(tf("Save failed ({})", &[&error])),
         }
         // the time it took is not the game's to make up
         self.next_frame = Instant::now();
@@ -3095,8 +3101,8 @@ impl App {
 
     fn load_state_from_path(&mut self, path: &Path) -> Result<(), String> {
         let Some(game) = &mut self.game else { return Err("no game running".to_owned()) };
-        let bytes = std::fs::read(path).map_err(|error| format!("could not read {}: {error}", path.display()))?;
-        game.system.load_state(&bytes).map_err(|error| format!("could not load state: {error}"))?;
+        let bytes = std::fs::read(path).map_err(|error| tf("Cannot open {} ({})", &[&path.display(), &error]))?;
+        game.system.load_state(&bytes).map_err(|error| tf("Load failed ({})", &[&error]))?;
         self.preview = preview::Preview::default();
         log::info!("loaded the state from {}", path.display());
         self.menus.menu_open = false;
@@ -3117,10 +3123,10 @@ impl App {
         let slot = self.menus.slot;
         let Some(path) = self.state_path(slot) else { return };
         match self.load_state_from_path(&path) {
-            Ok(()) => self.menus.toast = Some((format!("Loaded slot {slot}"), Instant::now())),
+            Ok(()) => self.menus.toast = Some((tf("Loaded slot {}", &[&slot]), Instant::now())),
             Err(error) => {
                 if !path.exists() {
-                    self.menus.message = Some(format!("Slot {slot} has no state saved."));
+                    self.menus.message = Some(tf("Slot {} is empty", &[&slot]));
                 } else {
                     self.menus.message = Some(error);
                 }
@@ -3138,7 +3144,7 @@ impl App {
     fn save_cheats(&mut self) {
         let (Some(path), Some(game)) = (self.cheats_path(), &self.game) else { return };
         if let Err(error) = zakuro_core::cheats::save(&path, &game.system.cheats) {
-            self.menus.message = Some(format!("The cheats can't be saved: {error}"));
+            self.menus.message = Some(tf("Save failed ({})", &[&error]));
         }
     }
 
@@ -3182,8 +3188,8 @@ impl App {
             let playing_here = self.game.as_ref().is_some_and(|game| game.system.title.as_ref().is_some_and(|title| title.program_id() == ALBW_EUR_PROGRAM_ID));
             let here = self.game.as_mut().filter(|_| playing_here).map(|game| albw_native::AlbwSnapshot::read(&mut game.system.memory)).filter(|snap| snap.in_game).map(|snap| (snap.course, snap.stage));
             let place = |place: Option<(u8, u32)>| match place {
-                Some((course, stage)) => format!("{}, room {stage}", albw_native::course_name(course)),
-                None => "In the menus".to_owned(),
+                Some((course, stage)) => tf("{} · Room {}", &[&albw_native::course_name(course), &stage]),
+                None => tr("In the menus").into_owned(),
             };
             // in co-op, each player's tunic, where his Link is and how his
             // packets come
@@ -3194,7 +3200,7 @@ impl App {
                     you: member.mac == own,
                     host: member.mac[3..] == [0, 0, 1],
                     colour: None,
-                    doing: if member.game.is_empty() { "In the menus".to_owned() } else { member.game.clone() },
+                    doing: if member.game.is_empty() { tr("In the menus").into_owned() } else { member.game.clone() },
                     drawn: false,
                     signal: None,
                     can_join: false,
@@ -3238,6 +3244,7 @@ impl App {
         let touch_mark = self.touch_mark();
         let map_marks = self.map_marks();
         let companion_hud_view = self.companion_hud_view();
+        let hud_language = i18n::current();
         let App {
             gui,
             window,
@@ -3324,6 +3331,7 @@ impl App {
                             })
                             .collect();
                         menus::companion_hud(ui.ctx(), screen, &draws, settings.nametag_size, settings.show_nametags);
+                        menus.life_hud.paint(ui.ctx(), screen, hud_language, Instant::now());
                     }
                     if let (Some(running), Some(game_overlay)) = (game.as_mut(), game_overlay.as_mut()) {
                         let pid = running.system.title.as_ref().map(|title| title.program_id());
@@ -3370,7 +3378,7 @@ impl App {
                 if let Some(game_overlay) = game_overlay.as_mut() {
                     game_overlay.essentials_ui_in_modal(ui, albw_memory);
                 } else {
-                    ui.label("ALBW Essentials is unavailable in this configuration.");
+                    ui.label(tr("ALBW Essentials is unavailable in this configuration.").as_ref());
                 }
             });
             if menus.multiplayer_open {
@@ -3485,6 +3493,7 @@ impl App {
                     "watching": watching.map(fmt_mac),
                     "watchable_count": watchable.len(),
                     "fallen_count": fallen.len(),
+                    "life_notice_visible": self.menus.life_hud.active() && !self.menus.over_game(),
                 }))
             } else {
                 None
@@ -4080,7 +4089,7 @@ fn download_play_view(guest: &zakuro_core::download_play::Guest, members: &[zaku
             let smdh = library::Smdh::parse(&offer.smdh);
             let own = library.children.iter().any(|own| own.title_id == offer.child);
             let blocked = if offer.guests >= offer.most {
-                Some("The host's game takes no more guests.".to_owned())
+                Some(tr("The host's game takes no more guests.").into_owned())
             } else if !offer.sends_child && !own {
                 Some(
                     "The game to download is encrypted on the card, so either player needs a decrypted copy of it: \
@@ -4102,11 +4111,11 @@ fn download_play_view(guest: &zakuro_core::download_play::Guest, members: &[zaku
         })
         .collect();
     let doing = guest.phase().map(|phase| match phase {
-        Phase::Asking => ("Asking the host to join.".to_owned(), None),
-        Phase::Waiting => ("Joined. The game downloads once the host starts it.".to_owned(), None),
-        Phase::Receiving { got, total } => ("Downloading the game.".to_owned(), Some(*got as f32 / (*total).max(1) as f32)),
-        Phase::Ready => ("Ready. Waiting for the host to start the game.".to_owned(), None),
-        Phase::Begun { .. } => ("Starting the game.".to_owned(), None),
+        Phase::Asking => (tr("Asking the host to join.").into_owned(), None),
+        Phase::Waiting => (tr("Joined. The game downloads once the host starts it.").into_owned(), None),
+        Phase::Receiving { got, total } => (tr("Downloading the game.").into_owned(), Some(*got as f32 / (*total).max(1) as f32)),
+        Phase::Ready => (tr("Ready. Waiting for the host to start the game.").into_owned(), None),
+        Phase::Begun { .. } => (tr("Starting the game.").into_owned(), None),
         Phase::Failed(why) => (why.clone(), None),
     });
     menus::DlpView { offers, doing }

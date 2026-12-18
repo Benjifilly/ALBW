@@ -63,6 +63,8 @@ def main() -> None:
                 f"ALBW {version} for Windows x64\r\n\r\n"
                 "Extract the full folder, then launch ALBW.exe. Keep overrides beside it.\r\n"
                 "Choose Play, select your own decrypted EUR game and click Recompile.\r\n"
+                "Use Settings > General > Interface language to change menus and notifications.\r\n"
+                "Console language controls the game separately.\r\n"
                 "Automatic updates can be disabled in Settings > General.\r\n"
                 "https://github.com/Benjifilly/ALBW\r\n"
             ))

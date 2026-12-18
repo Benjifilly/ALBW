@@ -172,7 +172,7 @@ fn fonts(extra: Vec<Vec<u8>>) -> egui::FontDefinitions {
 
 /// the system's fonts for Japanese, Korean and Chinese, the first one
 /// there of each kind that has the kind's characters.
-fn system_fonts() -> Vec<Vec<u8>> {
+pub(crate) fn system_fonts() -> Vec<Vec<u8>> {
     font_candidates()
         .into_iter()
         .filter_map(|(character, paths)| first_drawing(character, paths.iter().filter_map(|path| std::fs::read(path).ok())))
@@ -191,7 +191,7 @@ fn first_drawing(character: char, fonts: impl IntoIterator<Item = Vec<u8>>) -> O
 #[cfg(windows)]
 fn font_candidates() -> Vec<(char, Vec<std::path::PathBuf>)> {
     let folder = std::path::PathBuf::from(std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into())).join("Fonts");
-    let kinds: [(char, &[&str]); 3] = [('あ', &["YuGothM.ttc", "meiryo.ttc", "msgothic.ttc"]), ('한', &["malgun.ttf"]), ('汉', &["msyh.ttc", "simsun.ttc"])];
+    let kinds: [(char, &[&str]); 4] = [('あ', &["YuGothM.ttc", "meiryo.ttc", "msgothic.ttc"]), ('한', &["malgun.ttf"]), ('汉', &["msyh.ttc", "simsun.ttc"]), ('體', &["msjh.ttc", "mingliu.ttc"])];
     kinds.iter().map(|(character, names)| (*character, names.iter().map(|name| folder.join(name)).collect())).collect()
 }
 
@@ -253,6 +253,38 @@ mod tests {
         let mut with = Fonts::new(TextOptions::default(), fonts(found));
         for font in [egui::FontId::proportional(14.0), egui::FontId::monospace(14.0)] {
             assert!(with.has_glyphs(&font, name), "{font:?}");
+        }
+    }
+
+    #[test]
+    fn catalog_characters_are_covered_by_available_ui_and_hud_fonts() {
+        use ab_glyph::{Font, FontRef};
+        use crate::i18n::{entries_of, Lang};
+        let definitions = fonts(system_fonts());
+        for family in [crate::theme::regular(14.0), crate::theme::display(18.0), crate::theme::semibold(14.0), crate::theme::hud(14.0)] {
+            let faces: Vec<_> = definitions.families[&family.family].iter().map(|name| {
+                let font = &definitions.font_data[name];
+                FontRef::try_from_slice_and_index(&font.font, font.index).unwrap()
+            }).collect();
+            let covered = |c| faces.iter().any(|face| face.glyph_id(c).0 != 0);
+            for lang in Lang::ALL {
+                let sample = match lang {
+                    Lang::Japanese => 'あ',
+                    Lang::Korean => '한',
+                    Lang::ChineseSimplified => '汉',
+                    Lang::ChineseTraditional => '體',
+                    _ => 'A',
+                };
+                if !covered(sample) {
+                    eprintln!("{} system font unavailable", lang.code());
+                    continue;
+                }
+                let characters: std::collections::BTreeSet<_> = entries_of(lang).iter()
+                    .flat_map(|(_, value)| value.chars()).chain(lang.native_name().chars())
+                    .filter(|c| !c.is_whitespace() && !c.is_ascii()).collect();
+                let missing: String = characters.into_iter().filter(|&c| !covered(c)).collect();
+                assert!(missing.is_empty(), "{lang:?} {family:?} missing {missing}");
+            }
         }
     }
 

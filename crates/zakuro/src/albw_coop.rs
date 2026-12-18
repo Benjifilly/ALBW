@@ -1813,10 +1813,14 @@ impl Coop {
         mates
     }
 
+    pub(crate) fn supports_spectating(&self, snap: &AlbwSnapshot) -> bool {
+        snap.hook_version >= HOOK_LIFE && self.world.attached()
+    }
+
     /// a fallen Link spectates the living until a weathervane, see albw_life.
     fn life_frame(&mut self, memory: &mut Memory, snap: &AlbwSnapshot) {
         let mates = self.mates();
-        let hook = snap.hook_version >= HOOK_LIFE && self.world.attached();
+        let hook = self.supports_spectating(snap);
         let vane = self.lives.standing() && self.lives.vane_activated(memory, snap);
         let told = self.lives.notices.len();
         let step = self.lives.step(snap, &mates, vane, hook);

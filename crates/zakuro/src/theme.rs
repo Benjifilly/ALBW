@@ -14,7 +14,7 @@ use egui::{
 
 pub const APP_NAME: &str = "ALBW";
 pub const APP_TAGLINE: &str = "Native PC Port";
-pub const APP_VERSION: &str = "0.2.4";
+pub const APP_VERSION: &str = "0.2.5";
 
 const fn premultiply(c: u8, a: u8) -> u8 {
     ((c as u16 * a as u16 + 127) / 255) as u8
@@ -53,6 +53,7 @@ pub const ROW_HEIGHT: f32 = 34.0;
 pub const RADIUS: u8 = 8;
 
 const WORDMARK: &str = "albw-wordmark";
+const HUD: &str = "albw-hud";
 const SEMIBOLD: &str = "fresc-semibold";
 const DISPLAY: &str = "fresc-display";
 const DISPLAY_ITALIC: &str = "fresc-display-italic";
@@ -60,8 +61,24 @@ const DISPLAY_ITALIC: &str = "fresc-display-italic";
 const BACKDROP_BYTES: &[u8] = include_bytes!("../assets/fresc_backdrop.jpg");
 const GAME_ICON: &str = "fresc_game_icon";
 
+/// Shrink long translated labels before clipping at a single line.
+pub fn fit(painter: &Painter, text: String, mut font: FontId, color: Color32, width: f32) -> Arc<egui::Galley> {
+    let galley = painter.layout_no_wrap(text.clone(), font.clone(), color);
+    if galley.size().x <= width {
+        return galley;
+    }
+    font.size = (font.size * width / galley.size().x).max(font.size.min(11.0));
+    let mut job = LayoutJob::simple_singleline(text, font, color);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(width.max(1.0));
+    painter.layout_job(job)
+}
+
 pub fn regular(size: f32) -> FontId {
     FontId::proportional(size)
+}
+
+pub fn hud(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name(HUD.into()))
 }
 
 pub fn semibold(size: f32) -> FontId {
@@ -85,18 +102,17 @@ pub fn mono(size: f32) -> FontId {
     FontId::monospace(size)
 }
 
-/// The interface fonts installed on the system, read once: regular,
-/// semibold, the display serif and its italic.
-fn brand_font_files() -> [Option<Vec<u8>>; 4] {
+/// Interface and HUD typefaces available on the player's system.
+fn brand_font_files() -> [Option<Vec<u8>>; 5] {
     #[cfg(windows)]
     {
         let folder = std::path::PathBuf::from(std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into())).join("Fonts");
         let read = |name: &str| std::fs::read(folder.join(name)).ok();
-        [read("segoeui.ttf"), read("seguisb.ttf"), read("pala.ttf"), read("palai.ttf")]
+        [read("segoeui.ttf"), read("seguisb.ttf"), read("pala.ttf"), read("palai.ttf"), read("ARLRDBD.TTF").or_else(|| read("segoeuib.ttf"))]
     }
     #[cfg(not(windows))]
     {
-        [None, None, None, None]
+        [None, None, None, None, None]
     }
 }
 
@@ -104,7 +120,7 @@ fn brand_font_files() -> [Option<Vec<u8>>; 4] {
 pub fn font_definitions(extra: Vec<Vec<u8>>) -> egui::FontDefinitions {
     let mut fonts = egui::FontDefinitions::default();
     let base = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
-    let [regular, semibold, display, italic] = brand_font_files();
+    let [regular, semibold, display, italic, hud] = brand_font_files();
 
     let add = |fonts: &mut egui::FontDefinitions, name: &str, bytes: Option<Vec<u8>>| -> Option<String> {
         let bytes = bytes?;
@@ -125,6 +141,11 @@ pub fn font_definitions(extra: Vec<Vec<u8>>) -> egui::FontDefinitions {
         strong.retain(|font| font != name);
         strong.insert(0, name.clone());
     }
+    let mut rounded = strong.clone();
+    if let Some(name) = add(&mut fonts, HUD, hud) {
+        rounded.insert(0, name);
+    }
+    fonts.families.insert(FontFamily::Name(HUD.into()), rounded);
     let mut serif = proportional.clone();
     if let Some(name) = &display {
         serif.insert(0, name.clone());
@@ -144,7 +165,15 @@ pub fn font_definitions(extra: Vec<Vec<u8>>) -> egui::FontDefinitions {
 
     for (i, font) in extra.into_iter().enumerate() {
         let name = format!("system {i}");
-        fonts.font_data.insert(name.clone(), Arc::new(egui::FontData::from_owned(font)));
+        // epaint centers the fallback face including its line gap, but the
+        // glyph baseline omits the top half of that gap (notably Yu Gothic).
+        use ab_glyph::{Font, FontRef};
+        let offset = FontRef::try_from_slice(&font).ok().and_then(|face| {
+            face.units_per_em().map(|em| (face.line_gap_unscaled() / (2.0 * em)).clamp(0.0, 0.3))
+        }).unwrap_or_default();
+        let mut data = egui::FontData::from_owned(font);
+        data.tweak.y_offset_factor = offset;
+        fonts.font_data.insert(name.clone(), Arc::new(data));
         for family in fonts.families.values_mut() {
             family.push(name.clone());
         }
@@ -642,7 +671,7 @@ pub fn dialog(ctx: &egui::Context, id: &str, title: &str, width: f32, add_conten
                 .show(ui, |ui| {
                     ui.set_width(width - 40.0);
                     if !title.is_empty() {
-                        ui.label(caps_text(title, 12.0, OCHRE));
+                        ui.label(caps_text(&crate::i18n::tr(title), 12.0, OCHRE));
                         ui.add_space(8.0);
                     }
                     add_contents(ui);
@@ -715,7 +744,7 @@ pub fn tab_bar<T: Copy + PartialEq>(ui: &mut Ui, tabs: &[(T, &str)], active: &mu
     let area = Rect::from_min_max(pos2(bar.left() + 10.0, bar.top()), pos2(right_edge, bar.bottom()));
     if tabs.len() == 1 {
         let p = ui.painter_at(area);
-        let mut job = LayoutJob::simple_singleline(labels[0].to_owned(), display(21.0), TEXT);
+        let mut job = LayoutJob::simple_singleline(crate::i18n::tr(labels[0]).into_owned(), display(21.0), TEXT);
         job.wrap = egui::text::TextWrapping::truncate_at_width((area.width() - 18.0).max(10.0));
         let title = p.layout_job(job);
         p.galley(area.left_center() + vec2(10.0, -title.size().y / 2.0 + serif_nudge(21.0)), title, TEXT);
@@ -745,7 +774,7 @@ pub fn tabs_in(ui: &mut Ui, area: Rect, labels: &[&str], active: Option<usize>) 
     let widths = loop {
         let widths: Vec<_> = labels.iter().map(|text| {
             let extra = if icons && glyph(text).is_some() { 24.0 } else { 0.0 };
-            p.layout_no_wrap((*text).to_owned(), semibold(size), TEXT).size().x + pad * 2.0 + extra
+            p.layout_no_wrap(crate::i18n::tr(text).into_owned(), semibold(size), TEXT).size().x + pad * 2.0 + extra
         }).collect();
         if widths.iter().sum::<f32>() <= area.width() {
             break widths;
@@ -770,7 +799,8 @@ pub fn tabs_in(ui: &mut Ui, area: Rect, labels: &[&str], active: Option<usize>) 
                     return Some((at + if right { 1 } else { labels.len() - 1 }) % labels.len());
                 }
             }
-            p.text(area.center(), Align2::CENTER_CENTER, labels[at], semibold(12.0), OCHRE_BRIGHT);
+            let galley = fit(&p, crate::i18n::tr(labels[at]).into_owned(), semibold(12.0), OCHRE_BRIGHT, area.width() - 64.0);
+            p.galley(area.center() - galley.size() / 2.0, galley, OCHRE_BRIGHT);
             return None;
         }
     };
@@ -798,7 +828,7 @@ pub fn tabs_in(ui: &mut Ui, area: Rect, labels: &[&str], active: Option<usize>) 
             royal::glyph(&p, r.left_center() + vec2(pad + 8.0, 0.0), 19.0, icon, color);
             center.x += 12.0;
         }
-        p.text(center, Align2::CENTER_CENTER, *label, semibold(size), color);
+        p.text(center, Align2::CENTER_CENTER, crate::i18n::tr(label), semibold(size), color);
         if response.clicked() {
             clicked = Some(index);
         }
@@ -810,7 +840,7 @@ pub fn tabs_in(ui: &mut Ui, area: Rect, labels: &[&str], active: Option<usize>) 
 pub fn section(ui: &mut Ui, title: &str) {
     ui.add_space(10.0);
     let color = OCHRE_BRIGHT;
-    let galley = ui.painter().layout_no_wrap(title.to_owned(), display(17.0), color);
+    let galley = ui.painter().layout_no_wrap(crate::i18n::tr(title).into_owned(), display(17.0), color);
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), galley.size().y + 2.0), Sense::hover());
     let text_width = galley.size().x;
     let middle = rect.center().y.floor();
@@ -879,7 +909,10 @@ fn row_base(ui: &mut Ui, label: &str, interactive: bool) -> (RowState, Rect) {
         painter.rect_filled(bar, CornerRadius::same(1), accent.gamma_multiply(hover_t));
     }
     let color = if hot && interactive { OCHRE_BRIGHT } else { TEXT };
-    let galley = painter.layout_no_wrap(label.to_owned(), regular(14.5), color);
+    let galley = fit(painter, crate::i18n::tr(label).into_owned(), regular(14.5), color, (rect.width() - 105.0).max(rect.width() * 0.44));
+    if galley.elided {
+        response.clone().on_hover_text(crate::i18n::tr(label).as_ref());
+    }
     let label_width = galley.size().x;
     painter.galley(pos2(rect.left() + 14.0, rect.center().y - galley.size().y / 2.0), galley, color);
     let value = Rect::from_min_max(pos2((rect.left() + 14.0 + label_width + 14.0).min(rect.right() - 40.0), rect.top()), pos2(rect.right() - 12.0, rect.bottom()));
@@ -893,11 +926,13 @@ fn value_ui(ui: &mut Ui, value: Rect) -> Ui {
 
 /// Paints a value text right aligned in a row's value area, returning where it went.
 fn value_text(painter: &Painter, value: Rect, text: &str, color: Color32, right_inset: f32) -> Rect {
-    let galley = painter.layout(text.to_owned(), regular(13.0), color, f32::INFINITY);
+    if value.width() <= right_inset + 4.0 { return Rect::NOTHING; }
+    let text = crate::i18n::tr(text);
+    let galley = painter.layout(text.as_ref().to_owned(), regular(13.0), color, f32::INFINITY);
     let size = galley.size();
     let max_width = (value.width() - right_inset).max(10.0);
     let galley = if size.x > max_width {
-        let mut job = LayoutJob::simple_singleline(text.to_owned(), regular(13.0), color);
+        let mut job = LayoutJob::simple_singleline(text.into_owned(), regular(13.0), color);
         job.wrap = egui::text::TextWrapping::truncate_at_width(max_width);
         painter.layout_job(job)
     } else {
@@ -1111,7 +1146,8 @@ pub fn button_sized(ui: &mut Ui, text: &str, tone: Tone, height: f32) -> Respons
             }
         }
     };
-    let galley = ui.painter().layout_no_wrap(text.to_owned(), font.clone(), TEXT);
+    let text = crate::i18n::tr(text);
+    let galley = fit(ui.painter(), text.as_ref().to_owned(), font.clone(), TEXT, ui.max_rect().width() - 28.0);
     let pad = if matches!(tone, Tone::Quiet | Tone::Faint) { 8.0 } else { 14.0 };
     let size = vec2((galley.size().x + pad * 2.0).max(height), height);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
@@ -1133,8 +1169,7 @@ pub fn button_sized(ui: &mut Ui, text: &str, tone: Tone, height: f32) -> Respons
             painter.rect_stroke(rect.expand(2.0), CornerRadius::same(9), Stroke::new(1.5, OCHRE_BRIGHT), StrokeKind::Outside);
         }
         let color = color_for(hot);
-        let galley = ui.painter().layout_no_wrap(text.to_owned(), font, color);
-        ui.painter().galley(rect.center() - galley.size() / 2.0, galley, color);
+        ui.painter().galley_with_override_text_color(rect.center() - galley.size() / 2.0, galley, color);
     }
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
@@ -1153,14 +1188,14 @@ pub fn segment(ui: &mut Ui, text: &str, selected: bool, width: f32) -> Response 
     if response.has_focus() {
         painter.rect_stroke(rect.expand(2.0), CornerRadius::same(8), Stroke::new(1.0, OCHRE), StrokeKind::Outside);
     }
-    let galley = painter.layout_no_wrap(text.to_owned(), semibold(12.5), color);
+    let galley = fit(painter, crate::i18n::tr(text).into_owned(), semibold(12.5), color, rect.width() - 6.0);
     painter.galley(rect.center() - galley.size() / 2.0, galley, color);
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// Compact status text. Only interactive controls have a button background.
 pub fn chip(ui: &mut Ui, text: &str, color: Color32) -> Response {
-    let galley = ui.painter().layout_no_wrap(text.to_owned(), regular(12.0), color);
+    let galley = ui.painter().layout_no_wrap(crate::i18n::tr(text).into_owned(), regular(12.0), color);
     let size = vec2(galley.size().x + 10.0, 21.0);
     let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
     let painter = ui.painter();
@@ -1170,7 +1205,7 @@ pub fn chip(ui: &mut Ui, text: &str, color: Color32) -> Response {
 
 /// A dot and a word, saying how something stands.
 pub fn status(ui: &mut Ui, text: &str, color: Color32) -> Response {
-    let galley = ui.painter().layout_no_wrap(text.to_owned(), semibold(12.5), TEXT);
+    let galley = ui.painter().layout_no_wrap(crate::i18n::tr(text).into_owned(), semibold(12.5), TEXT);
     let size = vec2(galley.size().x + 14.0, galley.size().y.max(16.0));
     let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
     ui.painter().circle_filled(pos2(rect.left() + 4.0, rect.center().y), 3.5, color);
@@ -1189,7 +1224,7 @@ pub fn progress_bar(ui: &mut Ui, fraction: f32, width: f32) -> Response {
 
 /// A key as drawn in hints, in a small box.
 pub fn keycap(ui: &mut Ui, key: &str) {
-    let galley = ui.painter().layout_no_wrap(key.to_owned(), semibold(11.0), TEXT);
+    let galley = ui.painter().layout_no_wrap(crate::i18n::tr(key).into_owned(), semibold(11.0), TEXT);
     let size = vec2((galley.size().x + 10.0).max(20.0), 20.0);
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     ui.painter().rect(rect, CornerRadius::same(5), RAISED, Stroke::new(1.0, LINE_STRONG), StrokeKind::Inside);
@@ -1199,14 +1234,14 @@ pub fn keycap(ui: &mut Ui, key: &str) {
 /// A key and what it does, for the hints along the bottom of a menu.
 pub fn key_hint(ui: &mut Ui, key: &str, action: &str) {
     keycap(ui, key);
-    ui.label(egui::RichText::new(action).font(regular(12.0)).color(TEXT_DIM));
+    ui.label(egui::RichText::new(crate::i18n::tr(action).as_ref()).font(regular(12.0)).color(TEXT_DIM));
     ui.add_space(8.0);
 }
 
 /// A text field in ALBW's look.
 pub fn text_field<'a>(text: &'a mut String, hint: &str) -> egui::TextEdit<'a> {
     egui::TextEdit::singleline(text)
-        .hint_text(egui::RichText::new(hint).color(TEXT_FAINT))
+        .hint_text(egui::RichText::new(crate::i18n::tr(hint).as_ref()).color(TEXT_FAINT))
         .font(regular(13.0))
         .margin(Margin::symmetric(10, 6))
         .background_color(tint(0, 0, 0, 70))

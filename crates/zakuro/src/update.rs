@@ -134,6 +134,12 @@ impl Updater {
         self.root.as_deref()
     }
 
+    pub fn refresh_language(&mut self) {
+        if let Some(pending) = &self.pending {
+            self.status = crate::i18n::tf("{} · ready on exit", &[&pending.tag]);
+        }
+    }
+
     pub fn set_enabled(&mut self, enabled: bool) {
         let Some(root) = self.root.clone() else { return };
         if !enabled {
@@ -160,9 +166,9 @@ impl Updater {
         match result {
             Ok(None) => self.status = "Up to date".into(),
             Ok(Some(pending)) => {
-                self.status = format!("{} · ready on exit", pending.tag);
+                self.status = crate::i18n::tf("{} · ready on exit", &[&pending.tag]);
                 self.pending = Some(pending);
-                return Some(format!("ALBW {}. Close all windows to install.", self.status));
+                return Some(crate::i18n::tf("ALBW {}. Close all windows to install.", &[&self.status]));
             }
             Err(reason) => {
                 log::warn!("Update check: {reason}");

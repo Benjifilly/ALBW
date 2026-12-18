@@ -1,6 +1,7 @@
 //! the mods window's pages: a game's texture packs, which can be turned on
 //! and off and put in the order they win in, and its game file mods.
 
+use crate::i18n::{tf, tr};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, TryRecvError};
@@ -200,7 +201,7 @@ impl PacksView {
     fn list(&mut self, ui: &mut Ui, settings: &mut Settings, actions: &mut Vec<Action>) {
         let Some(&(program_id, _)) = self.game.as_ref() else {
             ui.add_space(20.0);
-            ui.label(RichText::new("Add a game to the library to give it texture packs.").color(theme::TEXT_DIM));
+            ui.label(RichText::new(tr("Add a game to the library to give it texture packs.").as_ref()).color(theme::TEXT_DIM));
             return;
         };
         // The global switch is applied once by App::apply_settings.
@@ -208,8 +209,8 @@ impl PacksView {
         if settings.renderer != Renderer::Vulkan || !settings.hardware_rasterizer {
             theme::card_frame().stroke(Stroke::new(1.0, theme::tint(226, 116, 98, 90))).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(RichText::new("Packs draw on the GPU through Vulkan").font(theme::semibold(13.5)).color(theme::TEXT));
-                ui.add(egui::Label::new(RichText::new("They need the Vulkan graphics API and the hardware rasterizer, which apply the next time the game starts.").font(theme::regular(12.5)).color(theme::TEXT_DIM)).wrap());
+                ui.label(RichText::new(tr("Packs draw on the GPU through Vulkan").as_ref()).font(theme::semibold(13.5)).color(theme::TEXT));
+                ui.add(egui::Label::new(RichText::new(tr("They need the Vulkan graphics API and the hardware rasterizer, which apply the next time the game starts.").as_ref()).font(theme::regular(12.5)).color(theme::TEXT_DIM)).wrap());
                 ui.add_space(6.0);
                 if theme::button(ui, "Use Vulkan and the GPU", Tone::Primary).clicked() {
                     settings.renderer = Renderer::Vulkan;
@@ -221,7 +222,11 @@ impl PacksView {
         ui.add_space(6.0);
         let total: usize = self.found.iter().filter(|pack| pack.enabled).filter_map(|pack| self.survey(pack)).map(|survey| survey.pictures).sum();
         ui.horizontal(|ui| {
-            let heading = if self.found.is_empty() { "Installed".to_owned() } else { format!("Installed  ·  {}", self.found.len()) };
+            let heading = if self.found.is_empty() {
+                tr("Installed").into_owned()
+            } else {
+                tf("Installed  ·  {}", &[&self.found.len()])
+            };
             ui.label(theme::caps_text(&heading, 11.0, theme::TEXT_FAINT));
             theme::buttons_right(ui, |ui| {
                 if theme::button_sized(ui, "Folder", Tone::Quiet, 26.0).clicked() {
@@ -235,7 +240,7 @@ impl PacksView {
         if let Some((done, all)) = self.copying {
             theme::card_frame().show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(RichText::new(format!("Copying the pack in  ·  {} of {} files", packs::count(done), packs::count(all))).color(theme::TEXT));
+                ui.label(RichText::new(tf("Copying the pack in  ·  {} of {} files", &[&packs::count(done), &packs::count(all)])).color(theme::TEXT));
                 theme::progress_bar(ui, done as f32 / all.max(1) as f32, ui.available_width());
             });
         }
@@ -273,12 +278,12 @@ impl PacksView {
         }
         ui.add_space(4.0);
         let summary = if self.in_game && settings.texture_packs {
-            format!("{} textures from the packs on  ·  {} on the GPU now", packs::count(total), packs::count(self.live_pictures))
+            tf("{} textures from the packs on  ·  {} on the GPU now", &[&packs::count(total), &packs::count(self.live_pictures)])
         } else {
-            format!("{} textures from the packs on", packs::count(total))
+            tf("{} textures from the packs on", &[&packs::count(total)])
         };
         ui.label(RichText::new(summary).font(theme::regular(12.0)).color(theme::TEXT_DIM));
-        ui.add(egui::Label::new(RichText::new("A pack higher in the list wins when two replace the same texture.").font(theme::regular(12.0)).color(theme::TEXT_FAINT)).wrap());
+        ui.add(egui::Label::new(RichText::new(tr("A pack higher in the list wins when two replace the same texture.").as_ref()).font(theme::regular(12.0)).color(theme::TEXT_FAINT)).wrap());
     }
 
     /// a pack's card: its pictures, name and size, the arrows that move it
@@ -316,9 +321,9 @@ impl PacksView {
         let name = truncated(painter, &self.name(pack), theme::semibold(14.5), name_color, text_width);
         painter.galley(pos2(text_left, rect.top() + 14.0), name, name_color);
         let (line, line_color) = match (self.survey(pack), self.inspected.get(&pack.path)) {
-            (Some(survey), _) if survey.pictures == 0 => ("No pictures ALBW reads".to_owned(), theme::BAD),
-            (Some(survey), _) => (format!("{} textures  ·  {}", packs::count(survey.pictures), packs::size(survey.bytes)), theme::TEXT_DIM),
-            _ => ("Reading the pack…".to_owned(), theme::TEXT_FAINT),
+            (Some(survey), _) if survey.pictures == 0 => (tr("No pictures ALBW reads").into_owned(), theme::BAD),
+            (Some(survey), _) => (tf("{} textures  ·  {}", &[&packs::count(survey.pictures), &packs::size(survey.bytes)]), theme::TEXT_DIM),
+            _ => (tr("Reading the pack…").into_owned(), theme::TEXT_FAINT),
         };
         let galley = truncated(painter, &line, theme::regular(12.5), line_color, text_width);
         painter.galley(pos2(text_left, rect.top() + 35.0), galley, line_color);
@@ -326,7 +331,7 @@ impl PacksView {
             (Some(author), Some(version)) => format!("{author}  ·  v{}", version.trim_start_matches(['v', 'V'])),
             (Some(author), None) => author.clone(),
             (None, Some(version)) => format!("v{}", version.trim_start_matches(['v', 'V'])),
-            (None, None) => if pack.folder == ROOT_PACK { "Laid straight in the textures folder".to_owned() } else { format!("Folder {}", pack.folder) },
+            (None, None) => if pack.folder == ROOT_PACK { tr("Laid straight in the textures folder").into_owned() } else { tf("Folder {}", &[&pack.folder]) },
         });
         if let Some(credit) = credit {
             let galley = truncated(painter, &credit, theme::regular(11.5), theme::TEXT_FAINT, text_width);
@@ -403,11 +408,11 @@ impl PacksView {
                 let (rect, _) = ui.allocate_exact_size(vec2(64.0, 64.0), Sense::hover());
                 paint_mosaic(ui, rect, &[], true, 10);
                 ui.add_space(8.0);
-                ui.label(RichText::new("No texture pack yet").font(theme::semibold(16.0)).color(theme::TEXT));
+                ui.label(RichText::new(tr("No texture pack yet").as_ref()).font(theme::semibold(16.0)).color(theme::TEXT));
                 ui.add_space(2.0);
                 ui.add(
                     egui::Label::new(
-                        RichText::new("Give each pack a folder of its own in the textures folder, or add one from anywhere. Packs made for Azahar or Citra work as they are.")
+                        RichText::new(tr("Give each pack a folder of its own in the textures folder, or add one from anywhere. Packs made for Azahar or Citra work as they are.").as_ref())
                             .font(theme::regular(12.5))
                             .color(theme::TEXT_DIM),
                     )
@@ -432,7 +437,7 @@ impl PacksView {
     fn detail(&self, ui: &mut Ui, actions: &mut Vec<Action>) {
         let picked = self.selected.as_ref().and_then(|selected| self.found.iter().position(|pack| &pack.path == selected));
         let Some(index) = picked else {
-            ui.label(RichText::new("Texture packs").font(theme::semibold(16.0)).color(theme::TEXT));
+            ui.label(RichText::new(tr("Texture packs").as_ref()).font(theme::semibold(16.0)).color(theme::TEXT));
             ui.add_space(4.0);
             for (title, body) in [
                 ("Where packs go", "Each pack in its own folder inside the game's textures folder. Add a pack copies one there for you."),
@@ -440,8 +445,8 @@ impl PacksView {
                 ("While playing", "Changes apply to the running game at once. Pictures load in the background as the game first draws with them."),
             ] {
                 ui.add_space(10.0);
-                ui.label(RichText::new(title).font(theme::semibold(13.5)).color(theme::OCHRE_BRIGHT));
-                ui.add(egui::Label::new(RichText::new(body).font(theme::regular(12.5)).color(theme::TEXT_DIM)).wrap());
+                ui.label(RichText::new(tr(title).as_ref()).font(theme::semibold(13.5)).color(theme::OCHRE_BRIGHT));
+                ui.add(egui::Label::new(RichText::new(tr(body).as_ref()).font(theme::regular(12.5)).color(theme::TEXT_DIM)).wrap());
             }
             return;
         };
@@ -455,10 +460,10 @@ impl PacksView {
         if let Some(survey) = survey {
             let mut credit = Vec::new();
             if let Some(author) = &survey.author {
-                credit.push(format!("by {author}"));
+                credit.push(tf("by {}", &[author]));
             }
             if let Some(version) = &survey.version {
-                credit.push(format!("version {}", version.trim_start_matches(['v', 'V'])));
+                credit.push(tf("version {}", &[&version.trim_start_matches(['v', 'V'])]));
             }
             if !credit.is_empty() {
                 ui.label(RichText::new(credit.join("  ·  ")).font(theme::regular(12.5)).color(theme::TEXT_DIM));
@@ -480,7 +485,7 @@ impl PacksView {
                 };
                 theme::info_row(ui, "Hashes", hashing, theme::TEXT_DIM);
                 if survey.other_formats > 0 {
-                    theme::info_row(ui, "Skipped", &format!("{} DDS or KTX pictures", packs::count(survey.other_formats)), theme::OCHRE);
+                    theme::info_row(ui, "Skipped", &tf("{} DDS or KTX pictures", &[&packs::count(survey.other_formats)]), theme::OCHRE);
                 }
             }
             None => {
@@ -488,7 +493,7 @@ impl PacksView {
             }
         }
         theme::section(ui, "In use");
-        theme::info_row(ui, "Priority", &format!("{} of {}", index + 1, self.found.len()), theme::TEXT);
+        theme::info_row(ui, "Priority", &tf("{} of {}", &[&(index + 1), &self.found.len()]), theme::TEXT);
         theme::info_row(ui, "Draws", if pack.enabled { "Yes" } else { "No, turned off" }, if pack.enabled { theme::GOOD } else { theme::TEXT_FAINT });
         if theme::action_row(ui, "Show in folder", Some(&pack.folder.replace(ROOT_PACK, "textures"))).response.clicked() {
             actions.push(Action::ShowFolder(pack.path.clone()));
@@ -502,15 +507,15 @@ impl PacksView {
                 ui.spacing_mut().item_spacing.y = 6.0;
                 ui.set_max_width(640.0);
                 let Some(&(program_id, _)) = self.game.as_ref() else {
-                    ui.label(RichText::new("Add a game to the library to give it mods.").color(theme::TEXT_DIM));
+                    ui.label(RichText::new(tr("Add a game to the library to give it mods.").as_ref()).color(theme::TEXT_DIM));
                     return;
                 };
                 let files = self.game_files.clone().unwrap_or_default();
                 theme::section(ui, "In the mods folder");
                 if !files.any() {
-                    ui.label(RichText::new("No game file mod is installed for this game.").font(theme::regular(12.5)).color(theme::TEXT_DIM));
+                    ui.label(RichText::new(tr("No game file mod is installed for this game.").as_ref()).font(theme::regular(12.5)).color(theme::TEXT_DIM));
                 }
-                let romfs = if files.romfs == 0 { "None".to_owned() } else { format!("{} files", packs::count(files.romfs)) };
+                let romfs = if files.romfs == 0 { "None".to_owned() } else { tf("{} files", &[&packs::count(files.romfs)]) };
                 theme::info_row(ui, "RomFS files", &romfs, if files.romfs > 0 { theme::TEXT } else { theme::TEXT_FAINT });
                 let code = if files.code.is_empty() { "None".to_owned() } else { files.code.join(", ") };
                 theme::info_row(ui, "Code patches", &code, if files.code.is_empty() { theme::TEXT_FAINT } else { theme::TEXT });
@@ -529,7 +534,7 @@ impl PacksView {
                     "code.bin replaces the game's code, and code.ips or code.bps patch it. Recompile the game after changing them, as native code is built from the code the mods give.",
                     "Mods load when the game starts.",
                 ] {
-                    ui.add(egui::Label::new(RichText::new(line).font(theme::regular(12.5)).color(theme::TEXT_DIM)).wrap());
+                    ui.add(egui::Label::new(RichText::new(tr(line).as_ref()).font(theme::regular(12.5)).color(theme::TEXT_DIM)).wrap());
                 }
             });
         });

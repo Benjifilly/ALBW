@@ -39,6 +39,8 @@ Using the ZIP instead? Extract the entire archive, open PowerShell in the folder
 
 ### First launch
 
+**Settings → General → Interface language** changes menus and co-op notices immediately. The default follows your system. Choose English, French, Spanish, German, Italian, Portuguese, Dutch, Russian, Japanese, Korean, Simplified Chinese or Traditional Chinese. **Console language** controls game text independently on the next launch or reset. See the [changelog](CHANGELOG.md).
+
 1. Choose **Play** and select the folder containing your decrypted game.
 2. Select **Recompile** under Play. If needed, install MinGW-w64 GCC or accept the offered Zig compiler download. Wait for **Native PC Port** to appear.
 3. Choose **Multiplayer** to set up a room, or **Play** to start solo.
@@ -57,9 +59,9 @@ Use the same ALBW revision on all PCs. The default room port is `24873`. For a q
 
 ### Revive a companion
 
-If a teammate is still standing, choose **Continue** after a defeat to watch them. The eye shows who you are watching. Use **L** and **R** to switch between two surviving players.
+If a teammate is still standing, choose **Spectate** after a defeat to watch them. The original game button reads **Spectate** in English and **Regarder** in French. Other game languages keep their original Continue label. The name above the hearts shows who you are watching. Use **L** and **R** to switch between two surviving players.
 
-When you see a broken heart, wait for your teammate to enter spectator mode, then activate a **weathervane**. A green heart confirms their return.
+When a teammate falls, wait for them to enter spectator mode, then activate a **weathervane**. A message above the hearts confirms their return.
 
 ## Make your character easy to spot
 

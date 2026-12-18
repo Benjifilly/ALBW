@@ -3,6 +3,7 @@
 //! anchors to warp back to from anywhere. In the menu's own window, or in a
 //! small floating one (F4) while playing.
 
+use crate::i18n::{tf, tr};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -44,11 +45,11 @@ fn active_feedback(ctx: &egui::Context) -> Option<String> {
 /// what a warp's end tells the player, joining the player named.
 fn outcome_text(outcome: &WarpOutcome, joining: &str) -> String {
     match outcome {
-        WarpOutcome::Arrived(Some(slot)) => format!("Warped to anchor {}", slot + 1),
-        WarpOutcome::Arrived(None) => "Room reloaded".to_owned(),
-        WarpOutcome::Joined => format!("Joined {joining}"),
-        WarpOutcome::Refused => "The game refused the warp. Try again standing still".to_owned(),
-        WarpOutcome::TimedOut => "The warp did not go through".to_owned(),
+        WarpOutcome::Arrived(Some(slot)) => tf("Warped to anchor {}", &[&(slot + 1)]),
+        WarpOutcome::Arrived(None) => tr("Room reloaded").into_owned(),
+        WarpOutcome::Joined => tf("Joined {}", &[&joining]),
+        WarpOutcome::Refused => tr("The game refused the warp. Try again standing still").into_owned(),
+        WarpOutcome::TimedOut => tr("The warp did not go through").into_owned(),
     }
 }
 
@@ -195,7 +196,7 @@ impl AlbwNativeOverlay {
                 ui.set_width(width);
                 egui::Frame::new().inner_margin(Margin { left: 16, right: 8, top: 6, bottom: 0 }).show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(theme::caps_text("ALBW Essentials", 12.0, theme::OCHRE));
+                        ui.label(theme::caps_text(&tr("ALBW Essentials"), 12.0, theme::OCHRE));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if theme::close_button(ui).clicked() {
                                 close = true;
@@ -263,11 +264,11 @@ fn header(ui: &mut Ui, snap: &AlbwSnapshot, running: bool, embedded: bool) {
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
             let (title, sub) = if snap.in_game {
-                (albw_native::course_name(snap.course).to_owned(), format!("Room {}  ·  entrance {}", snap.stage, snap.entrance))
+                (albw_native::course_name(snap.course).to_owned(), tf("Room {}  ·  entrance {}", &[&snap.stage, &snap.entrance]))
             } else if running {
-                ("Title screen".to_owned(), "Load your save to use the live tools.".to_owned())
+                (tr("Title screen").into_owned(), tr("Load your save to use the live tools.").into_owned())
             } else {
-                ("No game running".to_owned(), "Assists set now apply once the game starts.".to_owned())
+                (tr("No game running").into_owned(), tr("Assists set now apply once the game starts.").into_owned())
             };
             ui.label(RichText::new(title).font(theme::display(if embedded { 22.0 } else { 19.0 })).color(theme::TEXT));
             ui.label(RichText::new(sub).font(theme::regular(12.0)).color(theme::TEXT_FAINT));
@@ -310,16 +311,16 @@ fn link_column(ui: &mut Ui, mut memory: Option<&mut Memory>, tools: &mut AlbwEnh
             if theme::button_sized(ui, "Refill", Tone::Primary, 24.0).clicked() {
                 if let Some(mem) = memory.as_deref_mut() {
                     if tools.refill_hearts(mem, snap) {
-                        set_feedback(ui.ctx(), "Hearts refilled");
+                        set_feedback(ui.ctx(), tr("Hearts refilled"));
                     }
                 }
             }
         });
         theme::custom_row(ui, "Rupees", |ui| {
-            if theme::button_sized(ui, "Max", Tone::Secondary, 24.0).on_hover_text("9999 rupees").clicked() {
+            if theme::button_sized(ui, "Max", Tone::Secondary, 24.0).on_hover_text(tr("9999 rupees").as_ref()).clicked() {
                 if let Some(mem) = memory.as_deref_mut() {
                     if tools.set_rupees(mem, snap, MAX_RUPEES) {
-                        set_feedback(ui.ctx(), "Rupees set to 9999");
+                        set_feedback(ui.ctx(), tr("Rupees set to 9999"));
                     }
                 }
             }
@@ -327,7 +328,7 @@ fn link_column(ui: &mut Ui, mut memory: Option<&mut Memory>, tools: &mut AlbwEnh
                 if theme::button_sized(ui, &format!("+{amount}"), Tone::Secondary, 24.0).clicked() {
                     if let Some(mem) = memory.as_deref_mut() {
                         if tools.add_rupees(mem, snap, amount) {
-                            set_feedback(ui.ctx(), format!("{amount} rupees added"));
+                            set_feedback(ui.ctx(), tf("{} rupees added", &[&amount]));
                         }
                     }
                 }
@@ -337,8 +338,8 @@ fn link_column(ui: &mut Ui, mut memory: Option<&mut Memory>, tools: &mut AlbwEnh
 
     theme::section(ui, "Assists");
     let before = (tools.auto_heal, tools.speed_mult);
-    theme::toggle_row(ui, "Auto-heal", &mut tools.auto_heal).response.on_hover_text("Keeps Link's hearts full. Falling into a pit or water still sends him back.");
-    theme::slider_row(ui, "Move speed", &mut tools.speed_mult, 1.0..=2.0, 0.05, |v| format!("{v:.2}x")).response.on_hover_text("Speeds Link up while he walks, never during jumps, falls or events.");
+    theme::toggle_row(ui, "Auto-heal", &mut tools.auto_heal).response.on_hover_text(tr("Keeps Link's hearts full. Falling into a pit or water still sends him back.").as_ref());
+    theme::slider_row(ui, "Move speed", &mut tools.speed_mult, 1.0..=2.0, 0.05, |v| format!("{v:.2}x")).response.on_hover_text(tr("Speeds Link up while he walks, never during jumps, falls or events.").as_ref());
     if (tools.auto_heal, tools.speed_mult) != before {
         tools.keep();
     }
@@ -353,20 +354,27 @@ fn anchors_column(ui: &mut Ui, mut memory: Option<&mut Memory>, tools: &mut Albw
     } else {
         "Save a spot, then warp back to it in the same room. Recompile the game to warp from anywhere."
     };
-    ui.add(egui::Label::new(RichText::new(note).font(theme::regular(12.0)).color(theme::TEXT_DIM)).wrap());
+    ui.add(egui::Label::new(RichText::new(tr(note).as_ref()).font(theme::regular(12.0)).color(theme::TEXT_DIM)).wrap());
     let warping = tools.warp.map(|warp| warp.slot);
     for slot in 0..ANCHOR_SLOTS {
         let anchor = tools.anchors[slot];
         let mut asked = None;
         anchor_card(ui, slot, anchor, snap, tools.can_warp(slot, snap), warping == Some(Some(slot)), &mut asked);
         match asked {
-            Some(AnchorAsk::Save) if tools.save_anchor(slot, snap) => set_feedback(ui.ctx(), format!("Anchor {} saved", slot + 1)),
-            Some(AnchorAsk::Clear) if tools.clear_anchor(slot) => set_feedback(ui.ctx(), format!("Anchor {} cleared", slot + 1)),
+            Some(AnchorAsk::Save) if tools.save_anchor(slot, snap) => set_feedback(ui.ctx(), tf("Anchor {} saved", &[&(slot + 1)])),
+            Some(AnchorAsk::Clear) if tools.clear_anchor(slot) => set_feedback(ui.ctx(), tf("Anchor {} cleared", &[&(slot + 1)])),
             Some(AnchorAsk::Warp) => {
                 if let Some(mem) = memory.as_deref_mut() {
                     let same_room = anchor.is_some_and(|anchor| anchor.matches_location(snap));
                     if tools.warp_to_anchor(mem, slot, snap) {
-                        set_feedback(ui.ctx(), if same_room { format!("Warped to anchor {}", slot + 1) } else { "Warping…".to_owned() });
+                        set_feedback(
+                            ui.ctx(),
+                            if same_room {
+                                tf("Warped to anchor {}", &[&(slot + 1)])
+                            } else {
+                                tr("Warping…").into_owned()
+                            },
+                        );
                     }
                 }
             }
@@ -378,7 +386,7 @@ fn anchors_column(ui: &mut Ui, mut memory: Option<&mut Memory>, tools: &mut Albw
     if reload.response.clicked() {
         if let Some(mem) = memory.as_deref_mut() {
             if tools.reload_room(mem, snap) {
-                set_feedback(ui.ctx(), "Reloading the room…");
+                set_feedback(ui.ctx(), tr("Reloading the room…"));
             }
         }
     }
@@ -408,14 +416,14 @@ fn anchor_card(ui: &mut Ui, slot: usize, anchor: Option<albw_native::PositionAnc
     buttons.spacing_mut().item_spacing.x = 6.0;
     if set {
         let warp = buttons.add_enabled_ui(can_warp, |ui| theme::button_sized(ui, if warping { "Warping" } else { "Warp" }, Tone::Primary, 26.0)).inner;
-        let warp = warp.on_disabled_hover_text(if snap.in_game { "Link has to stand or walk, with no event running." } else { "Load your save first." });
+        let warp = warp.on_disabled_hover_text(tr(if snap.in_game { "Link has to stand or walk, with no event running." } else { "Load your save first." }).as_ref());
         if warp.clicked() {
             *asked = Some(AnchorAsk::Warp);
         }
         if buttons.add_enabled_ui(snap.in_game, |ui| theme::button_sized(ui, "Save here", Tone::Secondary, 26.0)).inner.clicked() {
             *asked = Some(AnchorAsk::Save);
         }
-        if theme::close_button(&mut buttons).on_hover_text("Clear this anchor").clicked() {
+        if theme::close_button(&mut buttons).on_hover_text(tr("Clear this anchor").as_ref()).clicked() {
             *asked = Some(AnchorAsk::Clear);
         }
     } else if buttons.add_enabled_ui(snap.in_game, |ui| theme::button_sized(ui, "Save here", Tone::Secondary, 26.0)).inner.clicked() {
@@ -429,15 +437,18 @@ fn anchor_card(ui: &mut Ui, slot: usize, anchor: Option<albw_native::PositionAnc
         Some(anchor) => {
             let title = albw_native::course_name(anchor.course).to_owned();
             let sub = if warping {
-                "Warping…".to_owned()
+                tr("Warping…").into_owned()
             } else if anchor.matches_location(snap) {
-                format!("Room {}  ·  here", anchor.stage)
+                tf("Room {}  ·  here", &[&anchor.stage])
             } else {
-                format!("Room {}", anchor.stage)
+                tf("Room {}", &[&anchor.stage])
             };
             (title, sub)
         }
-        None => ("Empty".to_owned(), "Save Link's spot to come back to it".to_owned()),
+        None => (
+            tr("Empty").into_owned(),
+            tr("Save Link's spot to come back to it").into_owned(),
+        ),
     };
     let title_color = if set { theme::TEXT } else { theme::TEXT_FAINT };
     let galley = clipped(painter, &title, theme::semibold(13.5), title_color, width);
@@ -454,7 +465,7 @@ fn clipped(painter: &egui::Painter, text: &str, font: egui::FontId, color: Color
 
 /// the pointers and numbers behind the tools, folded away.
 fn details(ui: &mut Ui, tools: &AlbwEnhancements, snap: &AlbwSnapshot, embedded: bool) {
-    egui::CollapsingHeader::new(RichText::new("Player, room and hook").font(theme::semibold(12.5)).color(theme::TEXT_DIM))
+    egui::CollapsingHeader::new(RichText::new(tr("Player, room and hook").as_ref()).font(theme::semibold(12.5)).color(theme::TEXT_DIM))
         .id_salt(if embedded { "albw_diag_modal" } else { "albw_diag_win" })
         .default_open(false)
         .show(ui, |ui| {
@@ -471,11 +482,11 @@ fn details(ui: &mut Ui, tools: &AlbwEnhancements, snap: &AlbwSnapshot, embedded:
                     0 => "Standing".to_owned(),
                     1 => "Walking".to_owned(),
                     u16::MAX => "—".to_owned(),
-                    other => format!("Busy ({other})"),
+                    other => tf("Busy ({})", &[&other]),
                 };
                 diag_row(ui, "Action", &action);
                 diag_row(ui, "Event", if snap.event_busy { "Running" } else { "None" });
-                diag_row(ui, "Hook", &format!("version {}, {} calls", snap.hook_version, snap.hook_beats));
+                diag_row(ui, "Hook", &tf("version {}, {} calls", &[&snap.hook_version, &snap.hook_beats]));
                 diag_row(ui, "Speed", &format!("{:.2}x", tools.clamped_speed()));
             });
         });
@@ -526,8 +537,8 @@ fn stat_tile(ui: &mut Ui, width: f32, label: &str, value: &str, bar: Option<(f32
 }
 
 fn diag_row(ui: &mut Ui, label: &str, value: &str) {
-    ui.label(RichText::new(label).font(theme::regular(12.0)).color(theme::TEXT_DIM));
-    ui.label(RichText::new(value).font(theme::mono(11.5)).color(theme::TEXT));
+    ui.label(RichText::new(tr(label).as_ref()).font(theme::regular(12.0)).color(theme::TEXT_DIM));
+    ui.label(RichText::new(tr(value).as_ref()).font(theme::mono(11.5)).color(theme::TEXT));
     ui.end_row();
 }
 

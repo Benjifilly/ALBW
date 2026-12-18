@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 use zakuro_core::room::Mac;
 
-use crate::albw_native::{is_heap_ptr, read_f32, read_u32, read_u8, write_f32, write_u32, AlbwSnapshot, PositionAnchor};
+use crate::albw_native::{is_heap_ptr, read_f32, read_u16, read_u32, read_u8, write_f32, write_u16, write_u32, write_u8, AlbwSnapshot, PositionAnchor};
 use crate::Memory;
 
 /// Link's actions: falling with no heart left, then the game over.
@@ -413,12 +413,118 @@ pub fn write_control(memory: &mut Memory, block: u32, spectate: Option<Option<[f
     }
 }
 
+// The EUR game-over layout owns its own text buffer. Never change the
+// message catalogue or the shared "Continue" used by other menus.
+const GAME_OVER_UI: u32 = 0x0071_42C8;
+const CONTINUE_PATH: [(u32, u32); 4] = [
+    (0x006E_F588, 0xF0),
+    (0x006F_2728, 0xC0),
+    (0x006F_26E4, 0x1AC),
+    (0x006F_0230, 0x11C),
+];
+
+pub(crate) fn sync_continue_label(memory: &mut Memory, snap: &AlbwSnapshot, watch: bool) {
+    if !snap.in_game || snap.action_state != DYING[1] || snap.health != 0 || snap.scene_pending {
+        return;
+    }
+    let mut pane = GAME_OVER_UI;
+    for (vtable, offset) in CONTINUE_PATH {
+        let Some(node) = read_u32(memory, pane).filter(|&p| is_heap_ptr(p)) else { return };
+        if read_u32(memory, node) != Some(vtable) {
+            return;
+        }
+        pane = node + offset;
+    }
+    let text = pane + 0x1F4;
+    if read_u32(memory, pane) != Some(0x006C_6380)
+        || read_u32(memory, pane + 0xA4) != Some(text)
+        || read_u16(memory, pane + 0xCC) != Some(41)
+        || !memory.is_readable(pane + 0x80, 11)
+    {
+        return;
+    }
+    let mut id = [0; 11];
+    memory.read_bytes(pane + 0x80, &mut id);
+    if &id != b"T_GmOvr_00\0" {
+        return;
+    }
+    // The length and capacity are in UTF-16 units including the terminator.
+    let Some(len @ 9..=10) = read_u16(memory, pane + 0xCE) else { return };
+    let mut current = [0u16; 10];
+    for i in 0..len as usize {
+        let Some(unit) = read_u16(memory, text + i as u32 * 2) else { return };
+        current[i] = unit;
+    }
+    let matches = |s: &str| current[..len as usize].iter().copied().eq(s.encode_utf16().chain([0]));
+    let replacement = match watch {
+        true if matches("Continuer") => "Regarder",
+        true if matches("Continue") => "Spectate",
+        false if matches("Regarder") => "Continuer",
+        false if matches("Spectate") => "Continue",
+        _ => return,
+    };
+    let Some(flags) = read_u8(memory, pane + 0xF4) else { return };
+    if !memory.is_writable(text, 20) || !memory.is_writable(text + 19, 1)
+        || !memory.is_writable(pane + 0xCE, 2) || !memory.is_writable(pane + 0xF4, 1)
+    {
+        return;
+    }
+    for (i, unit) in replacement.encode_utf16().chain([0]).enumerate() {
+        write_u16(memory, text + 2 * i as u32, unit);
+    }
+    write_u16(memory, pane + 0xCE, replacement.encode_utf16().count() as u16 + 1);
+    // Invalidate only the cached glyphs. Native focus and actions stay intact.
+    write_u8(memory, pane + 0xF4, flags | 4);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const A: Mac = [2, 0, 0, 0, 0, 1];
     const B: Mac = [2, 0, 0, 0, 0, 2];
+
+    #[test]
+    fn only_the_native_continue_label_changes_and_it_is_reversible() {
+        use zakuro_core::memory::{MemoryRegion, MemoryState, Permission};
+        let mut memory = Memory::new(false, 64 * 1024 * 1024);
+        for (addr, size) in [(0x0071_4000, 0x1000), (0x1400_0000, 0x5000)] {
+            let backing = memory.phys.allocate(MemoryRegion::Base, size).unwrap();
+            memory.map(addr, backing.addr, size, Permission::RW, MemoryState::Private);
+        }
+        let mut pane = GAME_OVER_UI;
+        for (i, (vtable, offset)) in CONTINUE_PATH.into_iter().enumerate() {
+            let object = 0x1400_0000 + 0x1000 * i as u32;
+            assert!(write_u32(&mut memory, pane, object));
+            assert!(write_u32(&mut memory, object, vtable));
+            pane = object + offset;
+        }
+        let text = pane + 0x1F4;
+        write_u32(&mut memory, pane, 0x006C_6380);
+        write_u32(&mut memory, pane + 0xA4, text);
+        write_u16(&mut memory, pane + 0xCC, 41);
+        memory.write_bytes(pane + 0x80, b"T_GmOvr_00\0");
+        let label = |m: &mut Memory| {
+            let n = read_u16(m, pane + 0xCE).unwrap();
+            let units: Vec<_> = (0..n).map(|i| read_u16(m, text + u32::from(i) * 2).unwrap()).collect();
+            assert_eq!(units.last(), Some(&0));
+            String::from_utf16(&units[..units.len() - 1]).unwrap()
+        };
+        for (original, watch) in [("Continuer", "Regarder"), ("Continue", "Spectate"), ("Quit game", "Quit game")] {
+            for (i, unit) in original.encode_utf16().chain([0]).enumerate() {
+                write_u16(&mut memory, text + 2 * i as u32, unit);
+            }
+            write_u16(&mut memory, pane + 0xCE, original.len() as u16 + 1);
+            write_u8(&mut memory, pane + 0xF4, 0xC8);
+            sync_continue_label(&mut memory, &snap(FAIRY, 20), true);
+            assert_eq!(label(&mut memory), original);
+            sync_continue_label(&mut memory, &snap(153, 0), true);
+            assert_eq!(label(&mut memory), watch);
+            assert_eq!(read_u8(&mut memory, pane + 0xF4), Some(if watch == original { 0xC8 } else { 0xCC }));
+            sync_continue_label(&mut memory, &snap(153, 0), false);
+            assert_eq!(label(&mut memory), original);
+        }
+    }
 
     #[test]
     fn a_spectator_watching_one_between_scenes_is_still_kept() {

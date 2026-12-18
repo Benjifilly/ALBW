@@ -123,7 +123,7 @@ pub fn copy_in(from: PathBuf, textures: PathBuf) -> Receiver<Copying> {
             let mut files = Vec::new();
             gather(&from, &from, &mut files, 0);
             if files.is_empty() {
-                return Err(format!("{name} holds no files"));
+                return Err(crate::i18n::tf("{} is empty", &[&name]));
             }
             let mut target = textures.join(&name);
             let mut n = 2;
@@ -135,9 +135,9 @@ pub fn copy_in(from: PathBuf, textures: PathBuf) -> Receiver<Copying> {
             for (done, relative) in files.iter().enumerate() {
                 let destination = target.join(relative);
                 if let Some(parent) = destination.parent() {
-                    std::fs::create_dir_all(parent).map_err(|error| format!("could not make {}, {error}", parent.display()))?;
+                    std::fs::create_dir_all(parent).map_err(|error| crate::i18n::tf("Cannot create {} ({})", &[&parent.display(), &error]))?;
                 }
-                std::fs::copy(from.join(relative), &destination).map_err(|error| format!("could not copy {}, {error}", relative.display()))?;
+                std::fs::copy(from.join(relative), &destination).map_err(|error| crate::i18n::tf("Cannot copy {} ({})", &[&relative.display(), &error]))?;
                 if done % 64 == 0 {
                     let _ = send.send(Copying::Progress { done, total });
                 }

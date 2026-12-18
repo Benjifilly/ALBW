@@ -1,0 +1,18 @@
+# Changelog
+
+## ALBW 0.2.5
+
+### Interface languages
+
+- Change menus and co-op notifications in **Settings → General → Interface language**. Choose automatic detection or any of 12 languages. Console language still controls game text.
+- Search settings by their translated labels. The launcher now translates library cards, controls, texture packs, Essentials, confirmation dialogs and progress messages.
+- Long labels adapt to smaller windows. The interface uses installed system fonts for Japanese, Korean and both Chinese scripts. If characters appear as boxes, install the corresponding Windows language fonts.
+
+### Co-op
+
+- After defeat, the original game button reads **Spectate** in English or **Regarder** in French while another player is available. It returns to **Continue** when nobody can be watched. Other game languages retain the original button label.
+- Co-op messages show the player’s name above the hearts and clear during room changes, dialogs and the defeat screen. Revival messages received while loading wait until play resumes.
+
+### Windows update
+
+Close all ALBW windows to finish an automatic update. For a manual installation, extract the full Windows ZIP and keep your own game, saves, settings and mods. Existing v0.2.4 native builds can be reused.
