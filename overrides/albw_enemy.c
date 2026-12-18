@@ -385,7 +385,65 @@ static void enm_write_pose_to_actor(Context *ctx, uint32_t actor, const float po
     mem_write32(ctx, actor + 0x504u, 0u);
 }
 
+/* The two field soldiers use +410 for the body and +418 for materials.
+   Select just the visual layer. The actor-level setter also changes AI flags. */
+static void enm_soldier_pose(Context *ctx, uint32_t block, uint32_t actor, uint32_t pose, uint32_t ret) {
+    uint32_t kind = enm_actor_kind(ctx, actor);
+    uint32_t clip = (pose >> 8) & 0x7Fu;
+    float frame = (float)(pose & 0xFFu);
+    if ((kind != 526u && kind != 527u) || clip >= 15u || (int16_t)mem_read16(ctx, actor + 0x508u) <= 0) {
+        return;
+    }
+    uint32_t anim = mem_read32(ctx, actor + 0x410u);
+    if (!enm_heap(anim) || mem_read32(ctx, anim) != 0u || mem_read32(ctx, anim + 4u) != 15u
+        || mem_read32(ctx, anim + 0x0Cu) != 1u) {
+        return;
+    }
+    uint32_t table = mem_read32(ctx, anim + 8u);
+    uint32_t active = mem_read32(ctx, anim + 0x14u);
+    if (!enm_heap(table) || !enm_heap(active)) {
+        return;
+    }
+    uint32_t res = mem_read32(ctx, table + clip * 4u);
+    uint32_t raw = enm_heap(res) ? mem_read32(ctx, res) : 0u;
+    if (!enm_heap(raw) || !(frame <= enm_f32(ctx, raw + 8u))) {
+        return;
+    }
+    if (mem_read32(ctx, active) != clip) {
+        uint32_t sel = block + ENM_ANIM_SEL;
+        for (uint32_t i = 0u; i < 0x5Cu; i += 4u) {
+            mem_write32(ctx, sel + i, 0u);
+        }
+        mem_write32(ctx, sel, 1u);
+        mem_write32(ctx, sel + 4u, 3u);
+        mem_write32(ctx, sel + 8u, sel + 0x0Cu);
+        mem_write32(ctx, sel + 0x0Cu, clip);
+        enm_set_f32(ctx, sel + 0x10u, frame);
+        enm_set_f32(ctx, sel + 0x14u, 1.0f);
+        enm_set_f32(ctx, sel + 0x18u, -1.0f);
+        enm_set_f32(ctx, sel + 0x1Cu, 1.0f);
+        mem_write32(ctx, sel + 0x20u, 0xFFFFFFFFu);
+        enm_call_guest(ctx, WALL_FN_ANIM_SELECT, anim, sel, 0u, 0u, ret, NULL);
+        if (ctx->exit) {
+            return;
+        }
+        active = mem_read32(ctx, anim + 0x14u);
+        if (!enm_heap(active) || mem_read32(ctx, active) != clip) {
+            return;
+        }
+    }
+    /* Leave playback speed intact for the next local tick or ownership handoff. */
+    enm_set_f32(ctx, active + 8u, frame);
+    enm_set_f32(ctx, active + 0x0Cu, frame);
+    mem_write8(ctx, active + 0x26u, 1u);
+    enm_count(ctx, block, EC_ANIMS);
+}
+
 static void enm_sync_anim(Context *ctx, uint32_t block, uint32_t actor, uint32_t target_anim, uint32_t ret) {
+    if ((target_anim & 0xF000u) == 0x8000u) {
+        enm_soldier_pose(ctx, block, actor, target_anim, ret);
+        return;
+    }
     if (target_anim >= 512u) {
         return;
     }

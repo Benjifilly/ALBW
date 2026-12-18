@@ -14,7 +14,7 @@ use egui::{
 
 pub const APP_NAME: &str = "ALBW";
 pub const APP_TAGLINE: &str = "Native PC Port";
-pub const APP_VERSION: &str = "0.2.3";
+pub const APP_VERSION: &str = "0.2.4";
 
 const fn premultiply(c: u8, a: u8) -> u8 {
     ((c as u16 * a as u16 + 127) / 255) as u8
@@ -360,13 +360,6 @@ pub fn icon_check(painter: &Painter, center: Pos2, size: f32, color: Color32) {
     painter.line_segment([pos2(center.x - size * 0.10, center.y + size * 0.40), pos2(center.x + size * 0.48, center.y - size * 0.34)], s);
 }
 
-/// A glowing indicator dot used for status toasts.
-pub fn icon_notice(painter: &Painter, center: Pos2, radius: f32, color: Color32) {
-    painter.circle_filled(center, radius * 1.45, color.gamma_multiply(0.18));
-    painter.circle_stroke(center, radius * 1.05, Stroke::new(1.1, color.gamma_multiply(0.75)));
-    painter.circle_filled(center, radius * 0.48, color);
-}
-
 /// Wireless signal waves for nearby room cards.
 pub fn icon_signal(painter: &Painter, center: Pos2, size: f32, color: Color32) {
     let origin = pos2(center.x - size * 0.42, center.y + size * 0.42);
@@ -475,18 +468,6 @@ pub fn icon_image(painter: &Painter, center: Pos2, size: f32, color: Color32) {
     painter.add(Shape::line(peaks, Stroke::new(1.2, color)));
 }
 
-/// Sacred golden triangle crest for banner dividers.
-pub fn triforce_crest(painter: &Painter, center: Pos2, size: f32, color: Color32) {
-    let h = size * 0.866;
-    let half = size * 0.5;
-    let tri = |top: Pos2| {
-        painter.add(Shape::convex_polygon(vec![top, pos2(top.x + half, top.y + h), pos2(top.x - half, top.y + h)], color, Stroke::NONE));
-    };
-    tri(pos2(center.x, center.y - h));
-    tri(pos2(center.x - half, center.y));
-    tri(pos2(center.x + half, center.y));
-}
-
 /// A chevron pointing left or right.
 pub fn chevron(painter: &Painter, center: Pos2, size: f32, right: bool, stroke: Stroke) {
     let dx = if right { size * 0.5 } else { -size * 0.5 };
@@ -511,16 +492,6 @@ pub fn hud_frame() -> egui::Frame {
         .stroke(Stroke::new(1.0, LINE_STRONG))
         .corner_radius(CornerRadius::same(10))
         .inner_margin(Margin::symmetric(12, 7))
-}
-
-/// The frame of a short message shown over everything for a moment.
-pub fn toast_frame() -> egui::Frame {
-    egui::Frame::new()
-        .fill(tint(60, 25, 6, 241))
-        .stroke(Stroke::new(1.0, OCHRE_LINE))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::symmetric(16, 9))
-        .shadow(Shadow { offset: [0, 6], blur: 18, spread: 0, color: Color32::from_black_alpha(150) })
 }
 
 /// A rounded card inside a dialog.

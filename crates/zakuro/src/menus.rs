@@ -171,19 +171,7 @@ impl SettingsTab {
     }
 }
 
-/// The co-op banner over the game while someone fell.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct LifeBanner {
-    /// the small line in capitals above.
-    pub label: String,
-    /// a name, in the serif.
-    pub title: String,
-    pub hint: String,
-    /// L and R switch whom the player watches.
-    pub switch: bool,
-    /// smaller, for the living, who still play.
-    pub compact: bool,
-}
+mod notices;
 
 /// a thin line that fades out at both ends.
 fn fading_line(painter: &egui::Painter, y: f32, left: f32, right: f32, fade: f32, color: Color32) {
@@ -194,73 +182,12 @@ fn fading_line(painter: &egui::Painter, y: f32, left: f32, right: f32, fade: f32
     theme::horizontal_gradient(painter, row(right - fade, right), color, clear);
 }
 
-fn paint_keycap(painter: &egui::Painter, center: egui::Pos2, key: &str) {
-    let rect = Rect::from_center_size(center, vec2(20.0, 18.0));
-    painter.rect(rect, CornerRadius::same(4), theme::tint(255, 238, 214, 16), Stroke::new(1.0, theme::LINE_STRONG), egui::StrokeKind::Inside);
-    let galley = painter.layout_no_wrap(key.to_owned(), theme::semibold(11.0), theme::TEXT);
-    painter.galley(center - galley.size() / 2.0, galley, theme::TEXT);
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BossBanner {
     pub peer_name: String,
     pub boss_name: String,
     pub course_name: String,
     pub arena: BossArena,
-}
-
-/// who fell and whom a fallen player watches: a dark band across the top of
-/// the picture that fades out to the sides, between two ochre threads.
-fn paint_life_banner(ctx: &egui::Context, banner: &LifeBanner, top: f32) -> f32 {
-    let painter = ctx.layer_painter(egui::LayerId::new(Order::Foreground, Id::new("life_banner")));
-    let screen = ctx.content_rect();
-    let title_size = if banner.compact { 20.0 } else { 27.0 };
-    let label = theme::spaced(&painter, &banner.label.to_uppercase(), theme::semibold(10.5), theme::OCHRE, 2.6);
-    let title = painter.layout_no_wrap(banner.title.clone(), theme::display(title_size), if banner.compact { theme::OCHRE_BRIGHT } else { theme::TEXT });
-    let hint = painter.layout_no_wrap(banner.hint.clone(), theme::regular(12.5), theme::TEXT_DIM);
-    let arrows = if banner.switch { 62.0 } else { 0.0 };
-    let content = label.size().x.max(title.size().x + arrows * 2.0).max(hint.size().x);
-    let width = (content + 240.0).min(screen.width() - 24.0);
-    let gap = if banner.compact { 2.0 } else { 4.0 };
-    let ornament = if banner.compact { 0.0 } else { 12.0 };
-    let pad = if banner.compact { 9.0 } else { 13.0 };
-    let height = pad + label.size().y + gap + title.size().y + ornament + gap + hint.size().y + pad;
-    let rect = Rect::from_min_size(pos2(screen.center().x - width / 2.0, top), vec2(width, height));
-    let fade = (width * 0.3).min(150.0);
-    let shade = theme::tint(49, 20, 6, if banner.compact { 178 } else { 210 });
-    let clear = theme::tint(49, 20, 6, 0);
-    theme::horizontal_gradient(&painter, Rect::from_min_max(rect.min, pos2(rect.left() + fade, rect.bottom())), clear, shade);
-    painter.rect_filled(Rect::from_min_max(pos2(rect.left() + fade, rect.top()), pos2(rect.right() - fade, rect.bottom())), 0.0, shade);
-    theme::horizontal_gradient(&painter, Rect::from_min_max(pos2(rect.right() - fade, rect.top()), rect.max), shade, clear);
-    fading_line(&painter, rect.top(), rect.left(), rect.right(), fade, theme::OCHRE_LINE);
-    fading_line(&painter, rect.bottom() - 1.0, rect.left(), rect.right(), fade, theme::OCHRE_LINE);
-
-    let cx = rect.center().x;
-    let mut y = rect.top() + pad;
-    painter.galley(pos2(cx - label.size().x / 2.0, y), label.clone(), theme::OCHRE);
-    y += label.size().y + gap;
-    let title_mid = y + title.size().y / 2.0 + theme::serif_nudge(title_size) * 0.35;
-    if banner.switch {
-        let side = title.size().x / 2.0;
-        let stroke = Stroke::new(1.6, theme::OCHRE);
-        theme::chevron(&painter, pos2(cx - side - 22.0, title_mid), 6.0, false, stroke);
-        theme::chevron(&painter, pos2(cx + side + 22.0, title_mid), 6.0, true, stroke);
-        paint_keycap(&painter, pos2(cx - side - 46.0, title_mid), "L");
-        paint_keycap(&painter, pos2(cx + side + 46.0, title_mid), "R");
-    }
-    painter.galley(pos2(cx - title.size().x / 2.0, y), title.clone(), theme::TEXT);
-    y += title.size().y;
-    if ornament > 0.0 {
-        let line_y = y + ornament / 2.0;
-        let reach = (title.size().x / 2.0).clamp(40.0, 110.0);
-        fading_line(&painter, line_y, cx - reach - 8.0, cx - 8.0, reach * 0.6, theme::OCHRE_LINE);
-        fading_line(&painter, line_y, cx + 8.0, cx + reach + 8.0, reach * 0.6, theme::OCHRE_LINE);
-        theme::triforce_crest(&painter, pos2(cx, line_y + 0.5), 5.0, theme::OCHRE);
-        y += ornament;
-    }
-    y += gap;
-    painter.galley(pos2(cx - hint.size().x / 2.0, y), hint, theme::TEXT_DIM);
-    height
 }
 
 fn paint_boss_banner(ctx: &egui::Context, banner: &BossBanner, top: f32, actions: &mut Vec<Action>) {
@@ -366,7 +293,7 @@ pub struct Menus {
     /// Something to tell the user for a moment, over the game, and since when.
     pub toast: Option<(String, Instant)>,
     /// In co-op, who fell and whom a fallen player watches, over the game.
-    pub life_banner: Option<LifeBanner>,
+    pub(crate) life_hud: notices::LifeHud,
     /// In co-op, an active boss battle another companion entered.
     pub boss_banner: Option<BossBanner>,
     /// Until when the hint saying how to open the menu shows over the game.
@@ -427,7 +354,7 @@ impl Default for Menus {
             rebinding_pad: None,
             message: None,
             toast: None,
-            life_banner: None,
+            life_hud: Default::default(),
             boss_banner: None,
             menu_hint_until: None,
             slot: 1,
@@ -708,7 +635,7 @@ impl Menus {
 
     /// Shows the hint saying how to open the menu over the game for a few seconds.
     pub fn show_menu_hint(&mut self) {
-        self.menu_hint_until = Some(Instant::now() + Duration::from_secs(7));
+        self.menu_hint_until = Some(Instant::now() + Duration::from_secs(4));
     }
 
     pub(crate) fn close_ingame_submodals(&mut self) {
@@ -1226,51 +1153,28 @@ impl Menus {
         let ctx = ui.ctx().clone();
         let top = if self.menu_open { TOP_BAR_HEIGHT + 12.0 } else { 14.0 };
 
-        let mut toast_y = -24.0;
+        let now = Instant::now();
         if !self.menu_open {
-            match self.menu_hint_until {
-                Some(until) if Instant::now() < until => {
-                    egui::Area::new(Id::new("menu_hint_toast")).anchor(Align2::CENTER_BOTTOM, vec2(0.0, toast_y)).interactable(false).show(&ctx, |ui| {
-                        theme::toast_frame().show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
-                                ui.label(RichText::new("Press").color(theme::TEXT_DIM));
-                                theme::keycap(ui, "F1");
-                                ui.label(RichText::new("or").color(theme::TEXT_DIM));
-                                theme::keycap(ui, "Home");
-                                ui.label(RichText::new("to open the menu").color(theme::TEXT_DIM));
-                            });
-                        });
-                    });
-                    toast_y -= 48.0;
-                    ctx.request_repaint_after(Duration::from_millis(100));
-                }
-                Some(_) => self.menu_hint_until = None,
-                None => {}
+            let reserve = if fps.is_some() || fast { 104.0 } else { 0.0 };
+            let height = self.life_hud.paint(&ctx, top, reserve, now);
+            if let Some(banner) = &self.boss_banner {
+                paint_boss_banner(&ctx, banner, top + height, &mut actions);
             }
         }
-        let mut banner_top = top;
-        if let Some(banner) = self.life_banner.as_ref().filter(|_| !self.menu_open) {
-            banner_top += paint_life_banner(&ctx, banner, banner_top) + 8.0;
-        }
-        if let Some(banner) = self.boss_banner.as_ref().filter(|_| !self.menu_open) {
-            paint_boss_banner(&ctx, banner, banner_top, &mut actions);
+        // One slot for short messages. An action takes priority over the startup hint.
+        if self.toast.as_ref().is_some_and(|(_, since)| now.duration_since(*since).as_secs_f32() >= 3.0) {
+            self.toast = None;
         }
         if let Some((text, since)) = &self.toast {
-            if since.elapsed() < Duration::from_millis(2600) {
-                let (anchor, offset) = if self.menu_open { (Align2::CENTER_TOP, vec2(0.0, top)) } else { (Align2::CENTER_BOTTOM, vec2(0.0, toast_y)) };
-                egui::Area::new(Id::new("toast")).order(Order::Tooltip).anchor(anchor, offset).interactable(false).show(&ctx, |ui| {
-                    theme::toast_frame().show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            theme::icon_notice(ui.painter(), ui.cursor().min + vec2(6.0, 9.0), 4.5, theme::OCHRE);
-                            ui.add_space(16.0);
-                            ui.add(egui::Label::new(RichText::new(text).font(theme::semibold(13.0)).color(theme::TEXT)).extend());
-                        });
-                    });
-                });
-                ctx.request_repaint();
+            let age = now.duration_since(*since).as_secs_f32();
+            notices::toast(&ctx, text, self.menu_open.then_some(top), age, 3.0 - age);
+            self.menu_hint_until = None;
+        } else if let Some(until) = self.menu_hint_until {
+            if self.menu_open || now >= until {
+                self.menu_hint_until = None;
             } else {
-                self.toast = None;
+                let left = until.duration_since(now).as_secs_f32();
+                notices::toast(&ctx, "Menu   F1 / Home", None, 4.0 - left, left);
             }
         }
 

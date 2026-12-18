@@ -54,8 +54,8 @@ use zakuro_gpu::{layout, GpuScreen, Overlay, PresentError, RendererKind, ScreenI
 use gui::Gui;
 use input::Keyboard;
 use library::Library;
-use menus::{Action, BossBanner, LifeBanner, Menus};
-use albw_life::{Life, Notice};
+use menus::{Action, BossBanner, Menus};
+use albw_life::Life;
 use zakuro_core::room::Mac;
 use present::Backend;
 use recompile::{Job, Stage, Toolchain, Wanted};
@@ -1256,7 +1256,7 @@ impl App {
         self.game = None;
         self.overlay_corner = None;
         self.prev_hook_counters = None;
-        self.menus.life_banner = None;
+        self.menus.life_hud = Default::default();
         self.menus.boss_banner = None;
         if let Some(audio) = &self.audio {
             audio.clear();
@@ -1394,7 +1394,7 @@ impl App {
         self.game = None;
         self.coop.forget();
         self.prev_hook_counters = None;
-        self.menus.life_banner = None;
+        self.menus.life_hud = Default::default();
         self.menus.boss_banner = None;
         self.overlay_corner = None;
         if let Some(room) = &self.room {
@@ -2790,48 +2790,7 @@ impl App {
             }
             let names: Vec<(Mac, String)> = self.room.as_ref().map(|room| room.members().into_iter().map(|member| (member.mac, member.nickname)).collect()).unwrap_or_default();
             let name = |mac: Mac| names.iter().find(|(id, _)| *id == mac).map_or_else(|| "A companion".to_owned(), |(_, name)| name.clone());
-            for notice in self.coop.take_life_notices() {
-                let text = match notice {
-                    Notice::Fell(mac) => Some(format!("{} fell. Activate a weathervane to bring them back", name(mac))),
-                    Notice::Back(mac) => Some(format!("{} is back", name(mac))),
-                    Notice::YouFell { watched: true } => Some("You fell. Choose Continue to watch the others until a weathervane".to_owned()),
-                    Notice::YouFell { watched: false } => None,
-                    Notice::Watching(mac) => Some(format!("Watching {}", name(mac))),
-                    Notice::RevivedBy(mac) => Some(format!("{} brought you back at a weathervane", name(mac))),
-                    Notice::Vane => Some("Weathervane activated: the fallen come back by you".to_owned()),
-                    Notice::Alone => Some("Nobody is left standing: you carry on alone".to_owned()),
-                };
-                if let Some(text) = text {
-                    self.menus.toast = Some((text, Instant::now()));
-                }
-            }
-            self.menus.life_banner = match self.coop.life_view() {
-                (Life::Spectating, watching, watchable, _) => Some(LifeBanner {
-                    label: "Spectating".to_owned(),
-                    title: watching.map_or_else(|| "The others".to_owned(), name),
-                    hint: "A companion has to activate a weathervane to bring you back".to_owned(),
-                    switch: watchable.len() > 1,
-                    compact: false,
-                }),
-                (Life::Fallen, _, watchable, _) if !watchable.is_empty() => Some(LifeBanner {
-                    label: "You fell".to_owned(),
-                    title: "Choose Continue".to_owned(),
-                    hint: "Then watch the others until a weathervane brings you back".to_owned(),
-                    switch: false,
-                    compact: false,
-                }),
-                (Life::Alive, _, _, fallen) if !fallen.is_empty() => {
-                    let who: Vec<String> = fallen.iter().map(|mac| name(*mac)).collect();
-                    Some(LifeBanner {
-                        label: if who.len() == 1 { "Fallen companion".to_owned() } else { "Fallen companions".to_owned() },
-                        title: who.join(" · "),
-                        hint: "Activate a weathervane to bring them back".to_owned(),
-                        switch: false,
-                        compact: true,
-                    })
-                }
-                _ => None,
-            };
+            self.menus.life_hud.update(self.coop.life_view(), self.coop.take_life_notices(), &name);
             if let Some(invite) = self.coop.boss_invite(&snap) {
                 let peer_name = name(invite.peer);
                 let boss_name = albw_enemy::boss_name(invite.arena.boss_kind).unwrap_or("Boss").to_owned();
@@ -3144,7 +3103,7 @@ impl App {
         self.overlay_corner = None;
         self.coop.forget();
         self.prev_hook_counters = None;
-        self.menus.life_banner = None;
+        self.menus.life_hud = Default::default();
         self.menus.boss_banner = None;
         if let Some(audio) = &self.audio {
             audio.clear();

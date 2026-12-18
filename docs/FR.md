@@ -45,6 +45,12 @@ Pour essayer seul, ouvre **ALBW.exe** deux fois. Crée un salon dans la premièr
 
 **F1** ouvre le menu. Le personnage et le décor se mettent à jour derrière le volet quand tu changes de tenue ou que tu actives ou désactives un pack. La partie reste en pause. **Tunics** sépare la tenue de la teinture. **Original** rétablit sa couleur initiale. **Settings → Link** permet de régler les pseudos et les portraits hors écran.
 
+### Revenir après une chute
+
+Si un autre joueur est encore debout, choisis **Continuer** après ta défaite. L’œil indique qui tu regardes. Utilise **L** et **R** pour changer de point de vue quand deux compagnons sont disponibles.
+
+Quand tu vois un cœur brisé, attends que ton compagnon passe en spectateur, puis active une **girouette**. Un cœur vert confirme son retour.
+
 ## Sauvegardes et mise à jour
 
 Ferme les fenêtres du jeu et copie les dossiers `user/`, `players/` et `states/` s’ils existent. La progression, les ennemis et certains changements de zone peuvent se désynchroniser.

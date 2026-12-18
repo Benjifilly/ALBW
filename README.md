@@ -55,6 +55,12 @@ Keep the `overrides/` directory beside the executable. After the first compilati
 
 Use the same ALBW revision on all PCs. The default room port is `24873`. For a quick local check, open **ALBW.exe** twice and connect the second window to `127.0.0.1:24873`.
 
+### Revive a companion
+
+If a teammate is still standing, choose **Continue** after a defeat to watch them. The eye shows who you are watching. Use **L** and **R** to switch between two surviving players.
+
+When you see a broken heart, wait for your teammate to enter spectator mode, then activate a **weathervane**. A green heart confirms their return.
+
 ## Make your character easy to spot
 
 With **F1** open, changing an outfit or toggling a texture pack refreshes the paused scene behind the panel. You can compare colours and textures without resuming gameplay. HD pictures may take a moment to load.

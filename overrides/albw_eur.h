@@ -17,7 +17,7 @@
 #define ALBW_SCRATCH_WARP_SCENE    0x007AFD2Cu
 #define COOP_SOUND_SCRATCH         0x007AFF90u /* 8 bytes: { ALBW_SOUND_VTABLE, cstr_addr } */
 
-#define ALBW_HOOK_VERSION 17u
+#define ALBW_HOOK_VERSION 18u
 
 /* The co-op mailbox, in the padding after the game's data (data and BSS end
    at 0x007AFA44, the mapping at 0x007B0000), which FRESC fills with the
@@ -690,6 +690,7 @@ int albw_prog_grant(Context *ctx);
 #define ENM_SUPPRESS_HEAD       0x0260u
 #define ENM_SUPPRESS_RING       0x0264u /* u32[32]: actor handles whose death drop is suppressed */
 #define ENM_SUPPRESS_CAP        32u
+#define ENM_ANIM_SEL            0x0300u /* 0x5C bytes for a single skeleton layer */
 #define ENM_SYNC_A              0x0400u /* 0x40 hdr + 64 x 0x80 */
 #define ENM_SYNC_B              0x2480u
 #define ENM_SYNC_HDR            0x0040u

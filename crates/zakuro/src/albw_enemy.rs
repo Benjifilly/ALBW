@@ -33,6 +33,7 @@ const OFF_ACTOR_PROFILE: u32 = 0x2D0;
 const OFF_ACTOR_HIDING: u32 = 0x2D7;
 const OFF_ACTOR_CALC_RADIUS: u32 = 0x3AC;
 const OFF_ACTOR_CULLED: u32 = 0x3CD;
+const OFF_ENEMY_BODY: u32 = 0x410;
 const OFF_ENEMY_ANIM: u32 = 0x418;
 const OFF_ENEMY_HP: u32 = 0x508;
 const OFF_ENEMY_MAX_HP: u32 = 0x50A;
@@ -153,6 +154,38 @@ const POSE_BOSS: u8 = 4;
 const POSE_SNAP: u8 = 8;
 
 const NO_ANIM: u16 = 0xFFFF;
+// Local mailbox only. Older hooks ignore animation values above 511.
+const SOLDIER_BODY: u16 = 0x8000;
+
+fn soldier_pose(anim: u16) -> bool {
+    anim & 0xF000 == SOLDIER_BODY
+}
+
+// Soldiers 526/527 have one material (index 0) and 15 skeletal clips. Use
+// 256..511 for the frame and the spare flag nibble for the clip. Legacy
+// clients skip out-of-range materials and keep reading movement and effects.
+fn wire_animation(anim: u16, flags: u8) -> (u16, u8) {
+    if soldier_pose(anim) {
+        (0x100 | (anim & 0xFF), flags | ((anim >> 4) as u8 & 0xF0))
+    } else {
+        (anim, flags)
+    }
+}
+
+fn local_animation(pose: &EnemyPose) -> u16 {
+    let kind = match pose.key {
+        EnemyKey::Static { kind, .. } | EnemyKey::Dynamic { kind, .. } | EnemyKey::Spawned { kind, .. } => kind,
+    };
+    if matches!(kind, 526 | 527) && (256..512).contains(&pose.anim) {
+        let clip = pose.flags >> 4;
+        if clip >= 15 {
+            return NO_ANIM;
+        }
+        SOLDIER_BODY | (u16::from(clip) << 8) | (pose.anim & 0xFF)
+    } else {
+        pose.anim
+    }
+}
 const MAX_HP_BOUND: i16 = 2048;
 const CMD_LEASE_FRAMES: u32 = 120;
 const KEEPALIVE_FRAMES: u32 = 15;
@@ -551,7 +584,7 @@ impl EnemyMotionBuffer {
             frame: sender_frame,
             pos: pose.pos,
             yaw: pose.yaw,
-            anim: pose.anim,
+            anim: local_animation(pose),
             flags: pose.flags,
         });
         while track.samples.len() > 10 {
@@ -565,8 +598,15 @@ impl EnemyMotionBuffer {
         let offset = self.clocks.get(&track.owner_tag).map_or(0.0, |c| c.offset);
         let target = local_frame as f64 - offset - TARGET_DELAY_FRAMES;
 
+        // A missing packet must not pin the local controller in a parry
+        // or a charge until the ownership timeout.
+        let latest_anim = if soldier_pose(latest.anim) && target > latest.frame as f64 + MAX_EXTRAPOLATE_FRAMES {
+            NO_ANIM
+        } else {
+            latest.anim
+        };
         if track.samples.len() < 2 {
-            return Some((track.owner_tag, latest.pos, latest.yaw, latest.anim, latest.flags, true));
+            return Some((track.owner_tag, latest.pos, latest.yaw, latest_anim, latest.flags, true));
         }
         let first = track.samples.front()?;
         if target <= first.frame as f64 {
@@ -589,7 +629,18 @@ impl EnemyMotionBuffer {
                 ];
                 let yaw = lerp_yaw(a.yaw, b.yaw, t);
                 let chosen = if t < 0.5 { a } else { b };
-                return Some((track.owner_tag, pos, yaw, chosen.anim, chosen.flags, false));
+                // Hold a discrete action until its own timestamp. Never blend
+                // through unrelated clips or run a looping walk backwards.
+                let anim = if soldier_pose(a.anim) && soldier_pose(b.anim) && t < 1.0 {
+                    if a.anim >> 8 == b.anim >> 8 && b.anim >= a.anim {
+                        a.anim + ((b.anim - a.anim) as f32 * t).round() as u16
+                    } else {
+                        a.anim
+                    }
+                } else {
+                    chosen.anim
+                };
+                return Some((track.owner_tag, pos, yaw, anim, chosen.flags, false));
             }
         }
         let prev = &track.samples[track.samples.len() - 2];
@@ -597,7 +648,7 @@ impl EnemyMotionBuffer {
         let span = latest.frame.saturating_sub(prev.frame) as f64;
         let d2 = dist_sq(&prev.pos, &latest.pos);
         if span <= 0.0 || span > 12.0 || d2 > SNAP_DIST_SQ || (latest.flags & POSE_SNAP) != 0 {
-            return Some((track.owner_tag, latest.pos, latest.yaw, latest.anim, latest.flags, (latest.flags & POSE_SNAP) != 0));
+            return Some((track.owner_tag, latest.pos, latest.yaw, latest_anim, latest.flags, (latest.flags & POSE_SNAP) != 0));
         }
         let ext = late.clamp(0.0, MAX_EXTRAPOLATE_FRAMES);
         let scale = (ext / span) as f32;
@@ -608,7 +659,7 @@ impl EnemyMotionBuffer {
         ];
         let dyaw = latest.yaw.wrapping_sub(prev.yaw) as i32;
         let yaw = latest.yaw.wrapping_add((dyaw as f32 * scale) as i32 as u32);
-        Some((track.owner_tag, pos, yaw, latest.anim, latest.flags, false))
+        Some((track.owner_tag, pos, yaw, latest_anim, latest.flags, false))
     }
 
     fn latest_info(&self, room: (u8, u32), key: &EnemyKey, local_frame: u32) -> Option<(u32, u32, u8)> {
@@ -914,7 +965,7 @@ impl Enemies {
                         continue;
                     }
                     let mut flags = ENM_FLAG_SNAP | ENM_FLAG_REMOTE_ACTIVE | if actor.is_boss { ENM_FLAG_BOSS } else { 0 };
-                    if anim < 512 && (actor.anim < 512 || anim != NO_ANIM) {
+                    if anim < 512 || soldier_pose(anim) {
                         flags |= ENM_FLAG_HAS_ANIM;
                     }
                     self.prev_target_pos.insert(key, (pos, yaw));
@@ -1073,7 +1124,7 @@ impl Enemies {
                     if need_snap {
                         flags |= ENM_FLAG_SNAP;
                     }
-                    if anim < 512 && (actor.anim < 512 || anim != NO_ANIM) {
+                    if anim < 512 || soldier_pose(anim) {
                         flags |= ENM_FLAG_HAS_ANIM;
                     }
                     (start, pos, yaw, anim)
@@ -1113,6 +1164,7 @@ impl Enemies {
                     }
                     self.last_sent.insert(key, (self.local_frame, actor.pos, actor.yaw, actor.anim, pflags));
                     let d2 = if local_pos_ok { dist_sq(&local_pos, &actor.pos) } else { 0.0 };
+                    let (anim, flags) = wire_animation(actor.anim, pflags);
                     send_candidates.push((
                         actor.is_boss,
                         actor.active,
@@ -1122,8 +1174,8 @@ impl Enemies {
                             owner_epoch: epoch,
                             pos: actor.pos,
                             yaw: actor.yaw,
-                            anim: actor.anim,
-                            flags: pflags,
+                            anim,
+                            flags,
                         },
                     ));
                 }
@@ -1218,7 +1270,7 @@ impl Enemies {
                     active: a.active,
                     is_boss: a.is_boss,
                     calc_radius: a.calc_radius,
-                    anim: a.anim,
+                    anim: if soldier_pose(a.anim) { (a.anim >> 8) & 15 } else { a.anim },
                     owner_tag,
                     is_owner: owner_tag == Some(local_tag),
                     mode,
@@ -1339,7 +1391,7 @@ impl Enemies {
             let active = read_u8(memory, actor + OFF_ACTOR_CULLED) == Some(0);
             let calc_radius = read_f32(memory, actor + OFF_ACTOR_CALC_RADIUS).unwrap_or(0.0);
             let is_boss = (calc_radius.is_finite() && calc_radius < 0.0) || is_boss_kind(kind);
-            let anim = read_enemy_anim(memory, actor);
+            let anim = read_enemy_anim(memory, actor, kind, active && hp > 0);
 
             let info = ScannedActor {
                 actor,
@@ -1776,7 +1828,11 @@ impl Enemies {
             if self.local_frame.saturating_sub(last_f) >= KEEPALIVE_FRAMES {
                 return true;
             }
-            dist_sq(&lpos, &pos) > 0.0001 || yaw.abs_diff(lyaw) > 0x0100_0000 || anim != lanim || flags != lflags
+            // Coalesce phase-only changes on stationary soldiers. Send a
+            // new action, a loop restart or a movement change immediately.
+            let phase_only = soldier_pose(anim) && anim >> 8 == lanim >> 8 && anim > lanim;
+            let send_anim = anim != lanim && (!phase_only || self.local_frame.saturating_sub(last_f) >= 3);
+            dist_sq(&lpos, &pos) > 0.0001 || yaw.abs_diff(lyaw) > 0x0100_0000 || send_anim || flags != lflags
         } else {
             if lflags != flags {
                 return true;
@@ -1831,7 +1887,27 @@ impl Enemies {
     }
 }
 
-fn read_enemy_anim(memory: &mut Memory, actor: u32) -> u16 {
+fn read_soldier_pose(memory: &mut Memory, actor: u32) -> Option<u16> {
+    let body = read_u32(memory, actor + OFF_ENEMY_BODY).filter(|&p| is_heap_ptr(p))?;
+    if read_u32(memory, body)? != 0 || read_u32(memory, body + 4)? != 15 || read_u32(memory, body + 0x0C)? != 1 {
+        return None;
+    }
+    let layer = read_u32(memory, body + 0x14).filter(|&p| is_heap_ptr(p))?;
+    let clip = read_u32(memory, layer).filter(|&i| i < 15)?;
+    let frame = read_f32(memory, layer + 8)?;
+    let length = read_f32(memory, layer + 0x14)?;
+    if !(0.0..=255.0).contains(&length) || !(0.0..=length).contains(&frame) {
+        return None;
+    }
+    Some(SOLDIER_BODY | ((clip as u16) << 8) | frame.round() as u16)
+}
+
+fn read_enemy_anim(memory: &mut Memory, actor: u32, kind: u16, live: bool) -> u16 {
+    if live && matches!(kind, 526 | 527) {
+        if let Some(pose) = read_soldier_pose(memory, actor) {
+            return pose;
+        }
+    }
     let Some(anim) = read_u32(memory, actor + OFF_ENEMY_ANIM).filter(|&p| is_heap_ptr(p)) else {
         return NO_ANIM;
     };
@@ -2068,6 +2144,68 @@ mod tests {
         // Remote dies/spectates -> instant failover back to local
         let p_dead = RoomPeer { sender_tag: 20, pos: [10.5, 0.0, 10.0], guard_yaw: None, alive: false, merged: false };
         assert_eq!(enm.update_owner((1, 1), key, &actor, 10, Some([18.0, 0.0, 10.0]), None, &[p_dead]), 10);
+    }
+
+    #[test]
+    fn soldiers_send_skeleton_instead_of_single_material_and_fall_back_safely() {
+        let (mut memory, _) = enemy_memory();
+        let actor = 0x1400_5000;
+        let body = 0x1400_7000;
+        let layer = 0x1400_8000;
+        assert!(write_u32(&mut memory, actor + OFF_ENEMY_BODY, body));
+        assert!(write_u32(&mut memory, body + 4, 15));
+        assert!(write_u32(&mut memory, body + 12, 1));
+        assert!(write_u32(&mut memory, body + 20, layer));
+        assert!(write_u32(&mut memory, layer, 13));
+        assert!(write_f32(&mut memory, layer + 8, 4.0));
+        assert!(write_f32(&mut memory, layer + 20, 12.0));
+        assert_eq!(read_enemy_anim(&mut memory, actor, 527, true), SOLDIER_BODY | 0xD04);
+        assert_eq!(read_enemy_anim(&mut memory, actor, 527, false), NO_ANIM);
+        assert_eq!(read_enemy_anim(&mut memory, actor, 558, true), NO_ANIM);
+        assert!(write_f32(&mut memory, layer + 8, 13.0));
+        assert_eq!(read_enemy_anim(&mut memory, actor, 526, true), NO_ANIM);
+        assert!(write_u32(&mut memory, body + 20, 0));
+        assert_eq!(read_enemy_anim(&mut memory, actor, 527, true), NO_ANIM);
+    }
+
+    #[test]
+    fn soldier_guard_follows_motion_clock_and_preserves_wire_flags() {
+        let key = EnemyKey::Static { kind: 527, placement: 155, spawn: [0; 3] };
+        let mut buf = EnemyMotionBuffer::default();
+        for (tick, packed) in [(100, 0x102), (104, 0xD00), (108, 0xD04), (112, 0x201), (116, 0x100)] {
+            let (anim, flags) = wire_animation(SOLDIER_BODY | packed, POSE_ACTIVE);
+            let pose = EnemyPose { key, owner_epoch: 1, pos: [0.0; 3], yaw: 0, anim, flags };
+            assert!(pose.sane() && (256..512).contains(&pose.anim));
+            assert_eq!(flags & 15, POSE_ACTIVE);
+            let decoded = postcard::from_bytes(&postcard::to_allocvec(&pose).unwrap()).unwrap();
+            assert_eq!(local_animation(&decoded), SOLDIER_BODY | packed);
+            buf.push((0, 26), 7, tick, tick, &decoded);
+        }
+        let at = |tick: u32| buf.sample((0, 26), &key, tick + 6).unwrap().3;
+        assert_eq!(at(103), SOLDIER_BODY | 0x102);
+        assert_eq!(at(104), SOLDIER_BODY | 0xD00);
+        assert_eq!(at(106), SOLDIER_BODY | 0xD02);
+        assert_eq!(at(112), SOLDIER_BODY | 0x201);
+        assert_eq!(at(116), SOLDIER_BODY | 0x100);
+        assert_eq!(at(121), NO_ANIM);
+        assert_eq!(wire_animation(0, POSE_ACTIVE), (0, POSE_ACTIVE));
+        assert_eq!(wire_animation(NO_ANIM, POSE_SNAP), (NO_ANIM, POSE_SNAP));
+    }
+
+    #[test]
+    fn soldier_pose_rate_limit_only_coalesces_forward_playback() {
+        let key = EnemyKey::Static { kind: 526, placement: 1, spawn: [0; 3] };
+        let mut enm = Enemies::default();
+        enm.last_sent.insert(key, (100, [0.0; 3], 0, SOLDIER_BODY | 0x105, POSE_ACTIVE));
+        enm.local_frame = 101;
+        let send = |enm: &Enemies, code: u16| {
+            enm.should_send_pose(&key, [0.0; 3], [0.0; 3], 0, SOLDIER_BODY | code, POSE_ACTIVE)
+        };
+        assert!(!send(&enm, 0x106));
+        assert!(send(&enm, 0x100));
+        assert!(send(&enm, 0xD00));
+        enm.local_frame = 103;
+        assert!(send(&enm, 0x108));
     }
 
     #[test]

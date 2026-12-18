@@ -54,7 +54,6 @@ fn outcome_text(outcome: &WarpOutcome, joining: &str) -> String {
 
 #[derive(Default)]
 pub struct AlbwNativeOverlay {
-    announced_hook: bool,
     enhancements: AlbwEnhancements,
     /// the player a warp under way goes to.
     joining: String,
@@ -277,12 +276,10 @@ fn header(ui: &mut Ui, snap: &AlbwSnapshot, running: bool, embedded: bool) {
             if let Some(message) = active_feedback(ui.ctx()) {
                 theme::chip(ui, &message, theme::GOOD);
                 ui.ctx().request_repaint_after(Duration::from_millis(200));
-            } else if snap.warps_between_areas() {
-                theme::chip(ui, "Native hook", theme::GOOD);
-            } else if snap.hook_active {
-                theme::chip(ui, "Old hook", theme::OCHRE).on_hover_text("Recompile the game to warp between areas.");
-            } else if running {
-                theme::chip(ui, "Interpreter", theme::TEXT_DIM);
+            } else if snap.hook_active && !snap.warps_between_areas() {
+                theme::chip(ui, "Recompile to enable travel", theme::OCHRE);
+            } else if running && !snap.hook_active {
+                theme::chip(ui, "Travel unavailable", theme::TEXT_DIM);
             }
         });
     });
@@ -497,10 +494,6 @@ impl GameOverlay for AlbwNativeOverlay {
         let notice = match outcome {
             Some(_) if std::mem::take(&mut self.quiet_warp) => None,
             Some(outcome) => Some(outcome_text(&outcome, &self.joining)),
-            None if snap.hook_active && !self.announced_hook => {
-                self.announced_hook = true;
-                Some(if snap.warps_between_areas() { "Native hook running".to_owned() } else { "Native hook running, an old one: recompile the game for every Essential".to_owned() })
-            }
             None => None,
         };
         OverlayText { corner: None, notice }
@@ -605,11 +598,11 @@ mod tests {
     }
 
     #[test]
-    fn the_overlay_announces_the_hook_once_heals_and_draws_the_panel() {
+    fn the_overlay_starts_quietly_heals_and_draws_the_panel() {
         let mut memory = mapped_in_game_memory();
         let mut overlay = AlbwNativeOverlay::default();
         overlay.enhancements.auto_heal = true;
-        assert!(overlay.frame(&mut memory).notice.as_deref().is_some_and(|notice| notice.starts_with("Native hook running")));
+        assert_eq!(overlay.frame(&mut memory), OverlayText::default());
         assert_eq!(overlay.frame(&mut memory), OverlayText::default());
         assert_eq!(albw_native::read_u8(&mut memory, TEST_PLAYER_PTR + albw_native::OFF_PLAYER_HEALTH), Some(12));
 
