@@ -4692,6 +4692,7 @@ dependencies = [
  "bitflags 2.13.2",
  "chrono",
  "env_logger",
+ "getrandom 0.3.4",
  "log",
  "lz4_flex",
  "postcard",

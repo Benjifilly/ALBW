@@ -17,10 +17,10 @@
 #define PROG_EVENT_FLAG_MAX 1016u
 #define PROG_SOURCE_FRAMES 180u
 
-enum { CAP_FLAG = 1, CAP_GRANT = 2, CAP_SLOT = 3, CAP_KEY = 4 };
-enum { CAP_KEY_SMALL_SPEND = 1, CAP_KEY_BOSS_SPEND = 3 };
+enum { CAP_FLAG = 1, CAP_GRANT = 2, CAP_SLOT = 3, CAP_KEY = 4, CAP_SHOP = 5 };
+enum { CAP_KEY_SMALL_SPEND = 1, CAP_KEY_BOSS_SPEND = 3, CAP_KEY_MAIAMAI_SPEND = 5 };
 enum { OP_SET_FLAG = 1, OP_SET_EVENT = 2, OP_GRANT_ITEM = 3, OP_SET_SLOT = 4, OP_KEY_REFUND = 5, OP_HEART_ADD = 6, OP_MAIAMAI_SYNC = 7, OP_BOTTLE_QUEST = 8 };
-enum { P_FLAGS, P_EVENTS, P_GRANTS, P_SLOTS, P_KEYS, P_SKIPPED, P_DONE, P_REFUSED, P_FAILED };
+enum { P_FLAGS, P_EVENTS, P_GRANTS, P_SLOTS, P_KEYS, P_SKIPPED, P_DONE, P_NOT_NOW, P_REFUSED, P_INTERRUPTED };
 
 #define CMD_SEQ    0x00u
 #define CMD_OP     0x04u
@@ -31,6 +31,17 @@ enum { P_FLAGS, P_EVENTS, P_GRANTS, P_SLOTS, P_KEYS, P_SKIPPED, P_DONE, P_REFUSE
 #define CMD_E      0x18u
 #define CMD_RESULT 0x1Cu
 
+#define CMD_PENDING     0u
+#define CMD_APPLIED     1u
+#define CMD_NOT_NOW     2u
+#define CMD_REFUSED     3u
+#define CMD_INTERRUPTED 4u
+#define CMD_IN_PROGRESS 5u
+
+#define SLOT_MODE_MONOTONE_MAX   1u
+#define SLOT_MODE_STAMINA_SCROLL 2u
+#define SLOT_MODE_RECLAIM_RENTED 3u
+
 /* who set a kind 3 flag, as 0x004AD9C0 sees lr (0x00588BEC jumps there
    keeping it), and who spends or grants right after */
 #define LR_CHEST_OPEN_FLAG    0x00326FE4u
@@ -40,6 +51,7 @@ enum { P_FLAGS, P_EVENTS, P_GRANTS, P_SLOTS, P_KEYS, P_SKIPPED, P_DONE, P_REFUSE
 #define LR_DOOR_BOSS_SPEND    0x00173894u
 #define LR_OBJ_GET_ITEM_GRANT 0x0028EE1Cu
 #define LR_FLAG_TO_EVENT      0x004ADAECu
+#define LR_RAVIO_RECLAIM      0x0033AD5Cu
 #define GRANT_END             0x003459A0u
 
 #define INV_SLOTS     0x28u /* u32[45] */
@@ -48,6 +60,7 @@ enum { P_FLAGS, P_EVENTS, P_GRANTS, P_SLOTS, P_KEYS, P_SKIPPED, P_DONE, P_REFUSE
 #define INV_SMALL_KEYS_BY_COURSE 0x10Cu
 #define INV_BOSS_KEYS_BY_COURSE  0x14Cu
 #define INV_MAIAMAI_FOUND 0xFCu
+#define INV_MAIAMAI_AVAILABLE 0xFDu
 #define INV_BOTTLES   0x70u /* u32[5]: 2 held */
 #define COURSE_BLOCKS 0x44u
 #define COURSE_BLOCK_SIZE 0x16Cu
@@ -225,6 +238,79 @@ RECOMP_OVERRIDE(0x004CDF18) {
     CALL(RECOMP_ORIGINAL(0x004CDF18));
 }
 
+/* A short lease so a state loaded outside a room cannot leave item
+   grants waiting for an absent host. */
+static int prog_resources(Context *ctx, uint32_t block) {
+    uint32_t stamp = mem_read32(ctx, block + PRG_RESOURCES);
+    return stamp && prog_hb(ctx) - stamp <= 3u;
+}
+
+/* EUR rental counter, distinct from other stores and story rewards.
+   +9D0 indexes the two item tables at 006A0348 and 006A0352.
+   +A3A selects 0 = purchase or 1 = rental. Index 9 is not a tool. */
+static uint32_t prog_article(Context *ctx, uint32_t shop, uint32_t *price) {
+    if (!prog_heap(shop) || shop >= ALBW_HEAP_MAX - 0xA40u) {
+        return 0u;
+    }
+    uint32_t index = mem_read8(ctx, shop + 0x9D0u);
+    uint32_t rent = mem_read8(ctx, shop + 0xA3Au);
+    if (index >= 9u || rent > 1u) {
+        return 0u;
+    }
+    *price = mem_read16(ctx, shop + (rent ? 0x9CEu : 0x9CCu));
+    return *price && *price <= 9999u ? (rent ? 0x20u : 0x09u) + index : 0u;
+}
+
+/* The shop's command 12 ignores the debit return value. Defer just this
+   debit to the host, so the normal wallet watcher cannot send it again. */
+RECOMP_OVERRIDE(0x0065307C) {
+    uint32_t block = prog_block(ctx), shop = ctx->r[0], price = 0u;
+    if (block && ctx->r[14] == 0x003120FCu && prog_resources(ctx, block) && !prog_quiet(ctx, block)) {
+        uint32_t item = prog_article(ctx, shop, &price);
+        if (item && ctx->r[1] == mem_read8(ctx, shop + 0xA3Au)) {
+            prog_note(ctx, block, CAP_SHOP, item, price, 0u, ctx->r[14]);
+            RETURN_TO(ctx->r[14]);
+        }
+    }
+    CALL(RECOMP_ORIGINAL(0x0065307C));
+}
+
+/* The other shop callback starts ObjGetItem in state 3 (00652E48).
+   Mark this exact grant even when it runs before the debit command. */
+RECOMP_OVERRIDE(0x003126F0) {
+    uint32_t block = prog_block(ctx), shop = ctx->r[0], price = 0u;
+    if (block && prog_resources(ctx, block) && !prog_quiet(ctx, block)) {
+        uint32_t item = prog_article(ctx, shop, &price);
+        if (item && mem_read8(ctx, shop + 0x9D3u) == 3u) {
+            mem_write32(ctx, block + PRG_SHOP_GRANT, item);
+            mem_write32(ctx, block + PRG_SHOP_HB, prog_hb(ctx));
+        }
+    }
+    CALL(RECOMP_ORIGINAL(0x003126F0));
+}
+
+/* EUR: the mother can take fewer than ten. Capture the cumulative donation
+   target before the native subtraction, which also makes retries harmless. */
+RECOMP_OVERRIDE(0x002559FC) {
+    uint32_t block = prog_block(ctx);
+    if (block && prog_resources(ctx, block) && !prog_quiet(ctx, block)
+        && ctx->r[0] == mem_read32(ctx, ALBW_PTR_PLAYER_SINGLETON)) {
+        uint32_t inv = prog_inventory(ctx), count = ctx->r[1];
+        if (inv && count && count <= 10u) {
+            uint32_t found = mem_read8(ctx, inv + INV_MAIAMAI_FOUND);
+            uint32_t left = mem_read8(ctx, inv + INV_MAIAMAI_AVAILABLE);
+            if (count <= left && left <= found && found <= 100u) {
+                prog_note(ctx, block, CAP_KEY, CAP_KEY_MAIAMAI_SPEND, count, found - left + count, ctx->r[14] & ~1u);
+            }
+        }
+    }
+    CALL(RECOMP_ORIGINAL(0x002559FC));
+}
+
+static int prog_is_ravio_slot(uint32_t slot) {
+    return (slot >= 2u && slot <= 4u) || (slot >= 6u && slot <= 11u);
+}
+
 /* Inventory::setItem (r0 the inventory, r1 the slot, r2 the level) outside the
    item-get, which tells its item: the stamina scroll, quests handed in,
    Ravio taking his items back */
@@ -233,9 +319,17 @@ RECOMP_OVERRIDE(0x002554BC) {
     uint32_t inv = ctx->r[0], slot = ctx->r[1], level = ctx->r[2], lr = ctx->r[14] & ~1u;
     if (block && slot < 45u && (lr < ALBW_FN_GIVE_ITEM || lr >= GRANT_END) && !prog_quiet(ctx, block) && inv == prog_inventory(ctx)) {
         uint32_t before = mem_read32(ctx, inv + INV_SLOTS + slot * 4u);
+        if (lr == LR_RAVIO_RECLAIM && prog_is_ravio_slot(slot) && before == 1u && level == 0u && mem_read32(ctx, block + PRG_SUPPRESS_RECLAIM) != 0u) {
+            prog_count(ctx, block, P_SKIPPED);
+            RETURN_TO(ctx->r[14]);
+        }
         if (before != level) {
             prog_note(ctx, block, CAP_SLOT, slot, level, before, lr);
             prog_count(ctx, block, P_SLOTS);
+            if (level == 3u && prog_is_ravio_slot(slot) && prog_resources(ctx, block)) {
+                /* The host issues the actual upgrade through OP_SET_SLOT. */
+                RETURN_TO(ctx->r[14]);
+            }
         }
     }
     CALL(RECOMP_ORIGINAL(0x002554BC));
@@ -303,6 +397,13 @@ int albw_prog_grant(Context *ctx) {
     if (item >= 0x61u) {
         return 0;
     }
+    if (item && lr == LR_OBJ_GET_ITEM_GRANT && item == mem_read32(ctx, block + PRG_SHOP_GRANT)) {
+        mem_write32(ctx, block + PRG_SHOP_GRANT, 0u);
+        if (prog_resources(ctx, block) && hb - mem_read32(ctx, block + PRG_SHOP_HB) <= 600u) {
+            prog_count(ctx, block, P_SKIPPED);
+            return 1;
+        }
+    }
     uint32_t source = 0u, has = 0u;
     if (mem_read32(ctx, block + PRG_LAST_FLAG_LR) == LR_CHEST_OPEN_FLAG && hb - mem_read32(ctx, block + PRG_LAST_FLAG_HB) <= PROG_SOURCE_FRAMES
         && mem_read32(ctx, block + PRG_LAST_FLAG_COURSE) == prog_course(ctx)) {
@@ -312,7 +413,8 @@ int albw_prog_grant(Context *ctx) {
     }
     prog_note(ctx, block, CAP_GRANT, item, source, has, lr);
     prog_count(ctx, block, P_GRANTS);
-    return 0;
+    /* Keep the item-get animation, but commit a Nice item only on approval. */
+    return item >= 0x4Du && item <= 0x55u && prog_resources(ctx, block);
 }
 
 static void prog_call(Context *ctx, uint32_t routine, uint32_t ret) {
@@ -354,7 +456,7 @@ static void prog_hud(Context *ctx, uint32_t slot, uint32_t ret) {
     prog_call(ctx, ALBW_FN_HUD_ITEM, ret);
 }
 
-/* 1 done (or nothing to do here), 2 not here, 3 not sane */
+/* CMD_APPLIED (1) done, CMD_NOT_NOW (2) not here, CMD_REFUSED (3) not sane */
 static uint32_t prog_run(Context *ctx, uint32_t block, uint32_t cmd, uint32_t ret) {
     uint32_t op = mem_read32(ctx, cmd + CMD_OP);
     uint32_t a = mem_read32(ctx, cmd + CMD_A), b = mem_read32(ctx, cmd + CMD_B), c = mem_read32(ctx, cmd + CMD_C);
@@ -364,34 +466,34 @@ static uint32_t prog_run(Context *ctx, uint32_t block, uint32_t cmd, uint32_t re
     uint32_t inv = player ? player + ALBW_OFF_INVENTORY : 0u;
     uint32_t mgr = mem_read32(ctx, ALBW_PTR_COURSE_MGR);
     if (!player) {
-        return 2u;
+        return CMD_NOT_NOW;
     }
     switch (op) {
     case OP_SET_FLAG:
         if (!prog_ptr(mgr) || c > 1u) {
-            return 3u;
+            return CMD_REFUSED;
         }
         if (a == 1u || a == 2u) {
             if (!b || b >= (a == 1u ? 32u : 256u)) {
-                return 3u;
+                return CMD_REFUSED;
             }
             if (d != course || (a == 1u && e != stage)) {
-                return 2u;
+                return CMD_NOT_NOW;
             }
             prog_set_flag(ctx, block, mgr, b, a, c, ret);
-            return 1u;
+            return CMD_APPLIED;
         }
         if (a != 3u || b >= 256u || d >= 64u) {
-            return 3u;
+            return CMD_REFUSED;
         }
         if (d == course && b) {
             prog_set_flag(ctx, block, mgr, b, 3u, c, ret);
-            return 1u;
+            return CMD_APPLIED;
         }
         /* another dungeon's flag, or the compass: straight in its course's
            block, once the blocks are where they are thought to be */
         if (course >= 64u || mem_read32(ctx, mgr + 0x40u) != mgr + COURSE_BLOCKS + course * COURSE_BLOCK_SIZE) {
-            return 2u;
+            return CMD_NOT_NOW;
         }
         mem_write32(ctx, block + PRG_REPLAYING_HB, prog_hb(ctx) + 1u);
         ctx->r[0] = mgr + COURSE_BLOCKS + d * COURSE_BLOCK_SIZE;
@@ -401,15 +503,15 @@ static uint32_t prog_run(Context *ctx, uint32_t block, uint32_t cmd, uint32_t re
         if (!ctx->exit) {
             mem_write32(ctx, block + PRG_REPLAYING_HB, 0u);
         }
-        return 1u;
+        return CMD_APPLIED;
     case OP_SET_EVENT: {
         uint32_t events = mem_read32(ctx, ALBW_PTR_EVENT_MGR);
         if (!a || a > PROG_EVENT_FLAG_MAX || b > 1u || !prog_ptr(events)) {
-            return 3u;
+            return CMD_REFUSED;
         }
         if (c && prog_ptr(mgr)) {
             prog_set_flag(ctx, block, mgr, a, 4u, b, ret);
-            return 1u;
+            return CMD_APPLIED;
         }
         mem_write32(ctx, block + PRG_REPLAYING_HB, prog_hb(ctx) + 1u);
         ctx->r[0] = events;
@@ -419,30 +521,44 @@ static uint32_t prog_run(Context *ctx, uint32_t block, uint32_t cmd, uint32_t re
         if (!ctx->exit) {
             mem_write32(ctx, block + PRG_REPLAYING_HB, 0u);
         }
-        return 1u;
+        return CMD_APPLIED;
     }
     case OP_GRANT_ITEM:
         /* the first sword, which also gives the spin: not over a better one */
         if (a != 0x1Bu) {
-            return 3u;
+            return CMD_REFUSED;
         }
         if (mem_read32(ctx, inv + INV_SLOTS) >= 2u) {
-            return 1u;
+            return CMD_APPLIED;
         }
         prog_give(ctx, block, a, player, ret);
-        return 1u;
+        return CMD_APPLIED;
     case OP_SET_SLOT: {
-        if (a >= 45u || b > 5u || (c != 1u && c != 2u)) {
-            return 3u;
+        if (a >= 45u || b > 5u || (c != SLOT_MODE_MONOTONE_MAX && c != SLOT_MODE_STAMINA_SCROLL && c != SLOT_MODE_RECLAIM_RENTED)) {
+            return CMD_REFUSED;
         }
         uint32_t at = inv + INV_SLOTS + a * 4u;
-        if (mem_read32(ctx, at) >= b) {
-            return 1u;
+        uint32_t cur = mem_read32(ctx, at);
+        if (c == SLOT_MODE_RECLAIM_RENTED) {
+            if (!prog_is_ravio_slot(a) || b != 0u) {
+                return CMD_REFUSED;
+            }
+            if (cur != 1u) {
+                return CMD_APPLIED;
+            }
+            mem_write32(ctx, at, 0u);
+            if (d) {
+                prog_hud(ctx, a, ret);
+            }
+            return CMD_APPLIED;
         }
-        if (c == 2u) {
+        if (cur >= b) {
+            return CMD_APPLIED;
+        }
+        if (c == SLOT_MODE_STAMINA_SCROLL) {
             uint32_t stamina = mem_read32(ctx, player + 0x5F8u);
             if (a != 0x26u || b != 2u) {
-                return 3u;
+                return CMD_REFUSED;
             }
             mem_write32(ctx, at, b);
             if (prog_ptr(stamina)) {
@@ -450,7 +566,7 @@ static uint32_t prog_run(Context *ctx, uint32_t block, uint32_t cmd, uint32_t re
                 ctx->r[1] = 1u;
                 prog_call(ctx, ALBW_FN_STAMINA_UP, ret);
                 if (ctx->exit) {
-                    return 1u;
+                    return CMD_INTERRUPTED;
                 }
             }
         } else {
@@ -459,11 +575,11 @@ static uint32_t prog_run(Context *ctx, uint32_t block, uint32_t cmd, uint32_t re
         if (d) {
             prog_hud(ctx, a, ret);
         }
-        return 1u;
+        return CMD_APPLIED;
     }
     case OP_KEY_REFUND:
         if (a >= 64u || b > 1u) {
-            return 3u;
+            return CMD_REFUSED;
         }
         if (a == course) {
             uint32_t at = inv + (b ? INV_BOSS_KEY : INV_SMALL_KEY);
@@ -474,41 +590,41 @@ static uint32_t prog_run(Context *ctx, uint32_t block, uint32_t cmd, uint32_t re
             uint8_t keys = mem_read8(ctx, at);
             mem_write8(ctx, at, b ? 1u : (keys < 8u ? keys + 1u : keys));
         }
-        return 1u;
+        return CMD_APPLIED;
     case OP_HEART_ADD:
         /* through the game's own grant, one piece or one container to what
            this player has; never to a fallen Link */
         if (a > 1u) {
-            return 3u;
+            return CMD_REFUSED;
         }
         if (!mem_read8(ctx, player + ALBW_OFF_PLAYER_HEALTH)) {
-            return 2u;
+            return CMD_NOT_NOW;
         }
         prog_give(ctx, block, a ? 0x04u : 0x08u, player, ret);
-        return 1u;
+        return CMD_APPLIED;
     case OP_MAIAMAI_SYNC:
         if (a) {
-            return 3u;
+            return CMD_REFUSED;
         }
         if (mem_read8(ctx, inv + INV_MAIAMAI_FOUND) >= 100u) {
-            return 1u;
+            return CMD_APPLIED;
         }
         ctx->r[0] = inv;
         prog_call(ctx, ALBW_FN_ADD_MAIAMAI, ret);
-        return 1u;
+        return CMD_APPLIED;
     case OP_BOTTLE_QUEST:
         if (a) {
-            return 3u;
+            return CMD_REFUSED;
         }
         for (uint32_t i = 0u; i < 5u; i++) {
             if (!mem_read32(ctx, inv + INV_BOTTLES + i * 4u)) {
                 prog_give(ctx, block, 0x13u, player, ret);
-                return 1u;
+                return CMD_APPLIED;
             }
         }
-        return 1u;
+        return CMD_APPLIED;
     default:
-        return 3u;
+        return CMD_REFUSED;
     }
 }
 
@@ -520,8 +636,24 @@ void albw_prog_frame(Context *ctx) {
         return;
     }
     mem_write32(ctx, block + PRG_HOOK_HB, prog_hb(ctx));
+    mem_write32(ctx, block + PRG_REPLAYING_HB, 0u);
+    mem_write32(ctx, block + PRG_GIVING_HB, 0u);
     uint32_t written = mem_read32(ctx, block + PRG_CMD_WRITTEN);
     uint32_t done = mem_read32(ctx, block + PRG_CMD_DONE);
+    uint32_t active = mem_read32(ctx, block + PRG_CMD_ACTIVE_SEQ);
+    if (active) {
+        mem_write32(ctx, block + PRG_CMD_ACTIVE_SEQ, 0u);
+        uint32_t next = done + 1u ? done + 1u : 1u;
+        if (active == next && written != done) {
+            uint32_t cmd = block + PRG_CMD_BASE + (active % PRG_CMD_CAP) * PRG_CMD_SIZE;
+            if (mem_read32(ctx, cmd + CMD_SEQ) == active && mem_read32(ctx, cmd + CMD_RESULT) == CMD_IN_PROGRESS) {
+                mem_write32(ctx, cmd + CMD_RESULT, CMD_INTERRUPTED);
+                prog_count(ctx, block, P_INTERRUPTED);
+            }
+            done = active;
+            mem_write32(ctx, block + PRG_CMD_DONE, done);
+        }
+    }
     if (written == done) {
         return;
     }
@@ -540,19 +672,26 @@ void albw_prog_frame(Context *ctx) {
     uint32_t ret = saved[14];
     ctx->budget = PROG_BUDGET;
     for (uint32_t n = 0u; done != written && n < PROG_COMMANDS_A_FRAME; n++) {
-        done = done + 1u ? done + 1u : 1u;
-        uint32_t cmd = block + PRG_CMD_BASE + (done % PRG_CMD_CAP) * PRG_CMD_SIZE;
-        mem_write32(ctx, block + PRG_CMD_DONE, done);
-        if (mem_read32(ctx, cmd + CMD_SEQ) != done) {
-            prog_count(ctx, block, P_FAILED);
+        uint32_t next = done + 1u ? done + 1u : 1u;
+        uint32_t cmd = block + PRG_CMD_BASE + (next % PRG_CMD_CAP) * PRG_CMD_SIZE;
+        if (mem_read32(ctx, cmd + CMD_SEQ) != next) {
+            done = next;
+            mem_write32(ctx, cmd + CMD_RESULT, CMD_REFUSED);
+            mem_write32(ctx, block + PRG_CMD_DONE, done);
+            prog_count(ctx, block, P_REFUSED);
             continue;
         }
+        mem_write32(ctx, cmd + CMD_RESULT, CMD_IN_PROGRESS);
+        mem_write32(ctx, block + PRG_CMD_ACTIVE_SEQ, next);
         uint32_t result = prog_run(ctx, block, cmd, ret);
         if (ctx->exit) {
             return;
         }
+        mem_write32(ctx, block + PRG_CMD_ACTIVE_SEQ, 0u);
         mem_write32(ctx, cmd + CMD_RESULT, result);
-        prog_count(ctx, block, result == 1u ? P_DONE : result == 2u ? P_REFUSED : P_FAILED);
+        done = next;
+        mem_write32(ctx, block + PRG_CMD_DONE, done);
+        prog_count(ctx, block, result == CMD_APPLIED ? P_DONE : result == CMD_NOT_NOW ? P_NOT_NOW : P_REFUSED);
     }
     int32_t used = PROG_BUDGET - ctx->budget;
     memcpy(ctx->r, saved, sizeof(saved));

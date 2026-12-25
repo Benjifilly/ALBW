@@ -28,6 +28,8 @@ jobs:
         run: rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal
       - name: Build the launcher and recompiler
         run: cargo build --locked --profile dev-fast --bin zakuro --bin 3dsrecomp
+      - name: Test room protocol, savedata and rendering
+        run: cargo test --locked --profile dev-fast -p zakuro-core -p zakuro-gpu
       - name: Run application tests without game data
         run: cargo test --locked --profile dev-fast -p zakuro
       - name: Verify the playtest client

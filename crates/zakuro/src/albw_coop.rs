@@ -8,7 +8,7 @@
 //! Player::updateModel draws their Links from (see overrides/albw_hooks.c).
 //! The packets carry no address of the game's.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -20,6 +20,7 @@ use crate::albw_bump::{Bump, Other};
 use crate::albw_dye;
 use crate::albw_life::{write_control, Life, Lives, Mate, Notice, HOOK_LIFE};
 use crate::albw_native::{is_heap_ptr, read_f32, read_u16, read_u32, read_u8, write_f32, write_u16, write_u32, AlbwSnapshot, PositionAnchor};
+use crate::albw_world::wallet::{AuthorityBinding, ResyncReason, WalletMsg};
 use crate::albw_world::{World, WorldEvent, COOP_WORLD_BLOCK, HOOK_WORLD, WORLD_MAGIC, WORLD_NAME, WORLD_SIZE};
 use crate::settings::LinkColour;
 use crate::Memory;
@@ -40,6 +41,26 @@ const PTR_EFX_MGR: u32 = 0x0070_A500;
 /// the 512 KiB linear-memory block and guest ExpHeap for remote held items.
 pub const COOP_HELD_HEAP_BLOCK: u32 = COOP_BASE + 0x18;
 pub const COOP_HELD_HEAP: u32 = COOP_BASE + 0x1C;
+// The native player heap can hold one extra body. Only reserve this block
+// when a second remote player actually needs a model (after sound scratch).
+const SECOND_BODY_BLOCK: u32 = 0x007A_FF98;
+const SECOND_BODY_HEAP: u32 = SECOND_BODY_BLOCK + 4;
+const SECOND_BODY_SIZE: u32 = 0x0002_0000;
+
+fn ensure_second_body_heap(memory: &mut Memory, linear_base: u32) -> bool {
+    ensure_coop_heap(
+        memory,
+        linear_base,
+        SECOND_BODY_BLOCK,
+        Some(SECOND_BODY_HEAP),
+        SECOND_BODY_SIZE,
+        b"FRESCBDY",
+        b"fresc_body\0",
+        0x100,
+    )
+    .is_some()
+}
+
 const HELD_HEAP_SIZE: u32 = 0x0008_0000;
 const HELD_HEAP_MAGIC: [u8; 8] = *b"FRESCHLD";
 const HELD_HEAP_NAME: &[u8] = b"fresc_held\0";
@@ -208,13 +229,39 @@ const SLOT_ZERO: u32 = 0xD4;
 const COOP_SLOT_ANIM_SEQ_BASE: u32 = 0x007A_FF24;
 const COOP_SLOT_ANIM_APPLIED_BASE: u32 = 0x007A_FF34;
 
-/// players speaking another version of the co-op do not see each other.
-const PROTOCOL: u16 = 17;
+const PROTOCOL: u16 = zakuro_core::room::COOP_PROTOCOL;
+const ADV_MAGIC: &[u8; 4] = b"ADV1";
+
+pub fn is_adventure_frame(bytes: &[u8]) -> bool {
+    bytes.starts_with(ADV_MAGIC)
+}
+const WALLET_BATCH: usize = 32;
+const WALLET_QUEUE: usize = 512;
 /// a peer's paintings kept, a little more than the playback delay.
 const PAINTINGS_KEPT: usize = 24;
 /// a push heard holds this many frames, packets come every frame or two.
 const PUSH_HOLD: u32 = 3;
 const MAX_WORLD_EVENTS: usize = 16;
+const MAX_COOP_BODY: usize = zakuro_core::room::LARGEST - 64;
+const SNAP_MAGIC: &[u8; 3] = b"SN1";
+const SNAP_CHUNK_MAX: usize = 8 * 1024;
+const SNAP_MAX_CHUNKS: u16 = crate::albw_prog::SNAPSHOT_MAX_BYTES.div_ceil(SNAP_CHUNK_MAX) as u16;
+const SNAP_MISSING_CAP: usize = 16;
+const SNAP_CHUNK_RESEND: Duration = Duration::from_millis(500);
+const SNAP_TRANSFER_TIMEOUT: Duration = Duration::from_secs(15);
+const SNAP_LEGACY_FALLBACK: Duration = Duration::from_secs(4);
+const SNAP_MAX_RETRIES: u8 = 4;
+const SNAP_MAX_REQ_RETRIES: u8 = 3;
+const SNAP_ACK_INTERVAL: Duration = Duration::from_millis(250);
+const SNAP_ACK_GAP_INTERVAL: Duration = Duration::from_millis(100);
+const SNAP_PENDING_CAP: usize = 64;
+const SNAP_ASSEMBLED_CAP: usize = 16;
+const SNAP_HIGH_WATER_CAP: usize = 128;
+const PENDING_WORLD_CAP: usize = 2048;
+const WORLD_INBOX_CAP: usize = 512;
+const WORLD_INBOX_PRIORITY_CAP: usize = 4096;
+const DEFERRED_PROGRESS_CAP: usize = 16_384;
+const PROGRESS_QUEUE_FEED_LIMIT: usize = 512;
 const SEND_KEEPALIVE: Duration = Duration::from_millis(33);
 const SEND_MIN_GAP_60HZ: Duration = Duration::from_millis(7);
 const SEND_MIN_GAP_30HZ: Duration = Duration::from_millis(20);
@@ -226,6 +273,7 @@ const MAX_EXTRAPOLATE_FRAMES: f64 = 3.0;
 const CLOCK_RESYNC_FRAMES: f64 = 60.0;
 /// a player not heard from for this long is gone.
 const SILENT: Duration = Duration::from_secs(3);
+const LIVING_PEER_DROP_GRACE: Duration = Duration::from_secs(30);
 /// frames the hook keeps drawing a Link with nothing new.
 const LEASE: u32 = 30;
 /// the vtable of Link's model, Player+600.
@@ -552,10 +600,8 @@ pub struct Packet {
     /// what changed in the sender's world, sent until acked.
     pub world_events: Vec<WorldEvent>,
     pub world_acks: Vec<(u32, u32)>,
-    /// the sender's rupees, the group's wallet, while his Link is in play.
-    pub wallet: Option<u16>,
-    /// the Links the sender's walks into, by their tag, and the step each
-    /// takes for it a frame.
+    pub wallet_msgs: Vec<WalletMsg>,
+    pub resources: Option<crate::albw_prog::resources::Frame>,
     pub pushes: Vec<(u32, [f32; 2])>,
     /// standing, fallen or spectating, see albw_life.
     pub life: u8,
@@ -575,7 +621,103 @@ pub struct Packet {
     pub boss_arena: Option<BossArena>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SnapFrame {
+    Request {
+        target_tag: u32,
+    },
+    Chunk {
+        target_tag: u32,
+        epoch: u64,
+        chunk_idx: u16,
+        chunk_count: u16,
+        total_len: u32,
+        crc32: u32,
+        data: Vec<u8>,
+    },
+    Ack {
+        target_tag: u32,
+        epoch: u64,
+        received_up_to: u16,
+        missing: Vec<u16>,
+        done: bool,
+    },
+}
+
+impl SnapFrame {
+    fn sane(&self) -> bool {
+        match self {
+            SnapFrame::Request { target_tag } => *target_tag != 0,
+            SnapFrame::Chunk { target_tag, epoch, chunk_idx, chunk_count, total_len, data, .. } => {
+                if *target_tag == 0
+                    || *epoch == 0
+                    || *chunk_count == 0
+                    || *chunk_count > SNAP_MAX_CHUNKS
+                    || *chunk_idx >= *chunk_count
+                    || *total_len == 0
+                    || *total_len as usize > crate::albw_prog::SNAPSHOT_MAX_BYTES
+                    || data.is_empty()
+                    || data.len() > SNAP_CHUNK_MAX
+                {
+                    return false;
+                }
+                let total = *total_len as usize;
+                if total.div_ceil(SNAP_CHUNK_MAX) != *chunk_count as usize {
+                    return false;
+                }
+                let expected_len = if *chunk_idx + 1 < *chunk_count {
+                    SNAP_CHUNK_MAX
+                } else {
+                    total - (*chunk_idx as usize * SNAP_CHUNK_MAX)
+                };
+                data.len() == expected_len
+            }
+            SnapFrame::Ack { target_tag, epoch, received_up_to, missing, done } => {
+                *target_tag != 0
+                    && *epoch != 0
+                    && *received_up_to <= SNAP_MAX_CHUNKS
+                    && missing.len() <= SNAP_MISSING_CAP
+                    && missing.iter().all(|&idx| idx < SNAP_MAX_CHUNKS)
+                    && (!*done || missing.is_empty())
+            }
+        }
+    }
+}
+
+struct OutgoingSnap {
+    epoch: u64,
+    bytes: Vec<u8>,
+    crc32: u32,
+    chunk_count: u16,
+    next_idx: u16,
+    resend_queue: VecDeque<u16>,
+    acked_up_to: u16,
+    retries: u8,
+    last_sent_at: Option<Instant>,
+    last_ack_at: Instant,
+    done: bool,
+}
+
+struct IncomingSnap {
+    sender_tag: u32,
+    epoch: u64,
+    total_len: u32,
+    crc32: u32,
+    chunk_count: u16,
+    chunks: Vec<Option<Vec<u8>>>,
+    received_count: u16,
+    max_received_idx: u16,
+    last_activity: Instant,
+    last_ack_at: Option<Instant>,
+    done: bool,
+}
+
 impl Packet {
+    fn has_fx1(&self) -> bool {
+        let hidden = self.pose.and_then(|pose| pose.visual).is_some_and(|v| v.hidden);
+        hidden || self.projectiles.iter().any(|p| p.flame.is_some())
+    }
+
     pub fn encode(&self) -> Vec<u8> {
         let Ok(mut bytes) = postcard::to_allocvec(self) else { return Vec::new() };
         // Keep the original postcard prefix byte-for-byte readable by v0.2.
@@ -595,9 +737,30 @@ impl Packet {
         bytes
     }
 
-    /// a packet of this co-op for this game, none for anything else.
-    pub fn decode(bytes: &[u8], program: u64) -> Option<Packet> {
+    pub fn encode_with_snap(&self, snap: Option<&SnapFrame>) -> Vec<u8> {
+        let mut bytes = self.encode();
+        if bytes.is_empty() {
+            return bytes;
+        }
+        if let Some(frame) = snap {
+            if self.has_fx1() || !frame.sane() {
+                return bytes;
+            }
+            let Ok(encoded_snap) = postcard::to_allocvec(frame) else {
+                return bytes;
+            };
+            bytes.extend_from_slice(SNAP_MAGIC);
+            bytes.extend_from_slice(&encoded_snap);
+        }
+        bytes
+    }
+
+    pub fn decode_with_snap(bytes: &[u8], program: u64) -> Option<(Packet, Option<SnapFrame>)> {
+        if is_adventure_frame(bytes) {
+            return None;
+        }
         let (mut packet, tail) = postcard::take_from_bytes::<Packet>(bytes).ok()?;
+        let mut snap = None;
         if let Some(fx) = tail.strip_prefix(b"FX1") {
             let (hidden, mut rest) = postcard::take_from_bytes::<bool>(fx).ok()?;
             if hidden {
@@ -611,6 +774,12 @@ impl Packet {
             if !rest.is_empty() {
                 return None;
             }
+        } else if let Some(sn) = tail.strip_prefix(SNAP_MAGIC) {
+            let (frame, rest) = postcard::take_from_bytes::<SnapFrame>(sn).ok()?;
+            if !rest.is_empty() || !frame.sane() {
+                return None;
+            }
+            snap = Some(frame);
         }
         (packet.protocol == PROTOCOL
             && packet.program == program
@@ -623,7 +792,10 @@ impl Packet {
             && packet.sound_acks.len() <= 8
             && packet.world_events.len() <= MAX_WORLD_EVENTS
             && packet.world_acks.len() <= 8
-            && packet.wallet.is_none_or(|wallet| wallet <= 9999)
+            && packet.resources.as_ref().is_none_or(|frame| frame.sane())
+            && packet.wallet_msgs.len() <= WALLET_BATCH
+            && packet.wallet_msgs.iter().all(|msg| msg.sane(packet.sender_tag))
+            && !packet.world_events.iter().any(|e| matches!(e.change, crate::albw_world::WorldChange::Wallet { .. }))
             && Life::from_wire(packet.life).is_some()
             && packet.pushes.len() <= 4
             && packet.pushes.iter().all(|(_, step)| step.iter().all(|v| v.is_finite() && v.abs() <= crate::albw_bump::PUSH_MOST * 2.0))
@@ -646,7 +818,184 @@ impl Packet {
                     && packet.push_blocks.iter().all(|blk| blk.sane())
                     && packet.boss_arena.is_none_or(|arena| arena.sane())
             })
+            .map(|packet| (packet, snap))
     }
+
+    /// a packet of this co-op for this game, none for anything else.
+    #[allow(dead_code)]
+    pub fn decode(bytes: &[u8], program: u64) -> Option<Packet> {
+        Self::decode_with_snap(bytes, program).map(|(packet, _)| packet)
+    }
+}
+
+fn fit_coop_packet_with_snap(packet: &mut Packet, snap: Option<&SnapFrame>) -> Option<(Vec<u8>, bool)> {
+    let attach = snap.filter(|_| !packet.has_fx1());
+    let encode_if_fits = |packet: &Packet, s: Option<&SnapFrame>| -> Option<Vec<u8>> {
+        let bytes = packet.encode_with_snap(s);
+        (!bytes.is_empty() && bytes.len() <= MAX_COOP_BODY).then_some(bytes)
+    };
+    if let Some(s) = attach {
+        if let Some(bytes) = encode_if_fits(packet, Some(s)) {
+            return Some((bytes, true));
+        }
+        if packet.painting.take().is_some() {
+            if let Some(bytes) = encode_if_fits(packet, Some(s)) {
+                return Some((bytes, true));
+            }
+        }
+        if !packet.tools.is_empty() {
+            packet.tools.clear();
+            if let Some(bytes) = encode_if_fits(packet, Some(s)) {
+                return Some((bytes, true));
+            }
+        }
+        if !packet.projectiles.is_empty() {
+            packet.projectiles.clear();
+            if let Some(bytes) = encode_if_fits(packet, Some(s)) {
+                return Some((bytes, true));
+            }
+        }
+        if !packet.effects.is_empty() {
+            packet.effects.clear();
+            if let Some(bytes) = encode_if_fits(packet, Some(s)) {
+                return Some((bytes, true));
+            }
+        }
+        if !packet.effect_events.is_empty() {
+            packet.effect_events.clear();
+            if let Some(bytes) = encode_if_fits(packet, Some(s)) {
+                return Some((bytes, true));
+            }
+        }
+        if !packet.sound_events.is_empty() {
+            packet.sound_events.clear();
+            if let Some(bytes) = encode_if_fits(packet, Some(s)) {
+                return Some((bytes, true));
+            }
+        }
+        if !packet.anim_events.is_empty() {
+            packet.anim_events.clear();
+            if let Some(bytes) = encode_if_fits(packet, Some(s)) {
+                return Some((bytes, true));
+            }
+        }
+        if !packet.enemies.is_empty() {
+            packet.enemies.clear();
+            if let Some(bytes) = encode_if_fits(packet, Some(s)) {
+                return Some((bytes, true));
+            }
+        }
+        if !packet.push_blocks.is_empty() {
+            packet.push_blocks.clear();
+            if let Some(bytes) = encode_if_fits(packet, Some(s)) {
+                return Some((bytes, true));
+            }
+        }
+        if !packet.pushes.is_empty() {
+            packet.pushes.clear();
+            if let Some(bytes) = encode_if_fits(packet, Some(s)) {
+                return Some((bytes, true));
+            }
+        }
+    }
+    fit_coop_packet(packet).map(|bytes| (bytes, false))
+}
+
+fn fit_coop_packet(packet: &mut Packet) -> Option<Vec<u8>> {
+    fn encode_if_fits(packet: &Packet) -> Option<Vec<u8>> {
+        let bytes = packet.encode();
+        (!bytes.is_empty() && bytes.len() <= MAX_COOP_BODY).then_some(bytes)
+    }
+
+    if let Some(bytes) = encode_if_fits(packet) {
+        return Some(bytes);
+    }
+    if packet.painting.take().is_some() {
+        if let Some(bytes) = encode_if_fits(packet) {
+            return Some(bytes);
+        }
+    }
+    if !packet.tools.is_empty() {
+        packet.tools.clear();
+        if let Some(bytes) = encode_if_fits(packet) {
+            return Some(bytes);
+        }
+    }
+    if !packet.projectiles.is_empty() {
+        packet.projectiles.clear();
+        if let Some(bytes) = encode_if_fits(packet) {
+            return Some(bytes);
+        }
+    }
+    if !packet.effects.is_empty() {
+        packet.effects.clear();
+        if let Some(bytes) = encode_if_fits(packet) {
+            return Some(bytes);
+        }
+    }
+    if !packet.effect_events.is_empty() {
+        packet.effect_events.clear();
+        if let Some(bytes) = encode_if_fits(packet) {
+            return Some(bytes);
+        }
+    }
+    if !packet.sound_events.is_empty() {
+        packet.sound_events.clear();
+        if let Some(bytes) = encode_if_fits(packet) {
+            return Some(bytes);
+        }
+    }
+    if !packet.anim_events.is_empty() {
+        packet.anim_events.clear();
+        if let Some(bytes) = encode_if_fits(packet) {
+            return Some(bytes);
+        }
+    }
+    if !packet.enemies.is_empty() {
+        packet.enemies.clear();
+        if let Some(bytes) = encode_if_fits(packet) {
+            return Some(bytes);
+        }
+    }
+    if !packet.push_blocks.is_empty() {
+        packet.push_blocks.clear();
+        if let Some(bytes) = encode_if_fits(packet) {
+            return Some(bytes);
+        }
+    }
+    if !packet.pushes.is_empty() {
+        packet.pushes.clear();
+        if let Some(bytes) = encode_if_fits(packet) {
+            return Some(bytes);
+        }
+    }
+    let had_world = !packet.world_events.is_empty();
+    let first_is_progress = packet.world_events.first().is_some_and(|ev| matches!(ev.change, crate::albw_world::WorldChange::Progress(_)));
+    while !packet.world_events.is_empty() {
+        packet.world_events.pop();
+        if let Some(bytes) = encode_if_fits(packet) {
+            if had_world && packet.world_events.is_empty() {
+                log::warn!("co-op: single world event exceeded {MAX_COOP_BODY} bytes (progress={first_is_progress}); skipped in this packet");
+            }
+            return Some(bytes);
+        }
+    }
+    if packet.boss_arena.take().is_some() || packet.pose.take().is_some() {
+        if let Some(bytes) = encode_if_fits(packet) {
+            return Some(bytes);
+        }
+    }
+    if !packet.anim_acks.is_empty() || !packet.effect_acks.is_empty() || !packet.sound_acks.is_empty() || !packet.world_acks.is_empty() {
+        packet.anim_acks.clear();
+        packet.effect_acks.clear();
+        packet.sound_acks.clear();
+        packet.world_acks.clear();
+        if let Some(bytes) = encode_if_fits(packet) {
+            return Some(bytes);
+        }
+    }
+    log::warn!("co-op: outgoing packet still exceeded {MAX_COOP_BODY} bytes after shedding; skipped");
+    None
 }
 
 impl Pose {
@@ -1182,8 +1531,6 @@ struct Peer {
     world_inbox: VecDeque<WorldEvent>,
     /// the room he was last seen in, to tell him the world when he comes.
     world_room: Option<(u8, u32)>,
-    /// his rupees, last heard.
-    wallet: Option<u16>,
     /// his push on the player's Link and the frame it was heard.
     push: Option<(u32, [f32; 2])>,
     life: Life,
@@ -1312,8 +1659,9 @@ pub struct Coop {
     recent_efx: VecDeque<String>,
     recent_sounds: VecDeque<String>,
     last_sent: Option<Instant>,
-    /// the last sample sent, sent again while the game waits on its menu.
-    last_packet: Option<Vec<u8>>,
+    /// the last sample sent, kept as a template for pause keepalives.
+    last_packet: Option<Packet>,
+    ack_cursor: usize,
     dyes_ready: bool,
     /// said once a game why a held model could not be built.
     told_full: bool,
@@ -1324,12 +1672,31 @@ pub struct Coop {
     next_world_event_id: u32,
     pending_world_events: VecDeque<WorldEvent>,
     last_world_trace: crate::albw_world::WorldCounters,
-    /// the players whose wallet this one took, by their tag.
-    wallet_aligned: HashSet<u32>,
+    wallet_ready: bool,
+    wallet_sync_at: Option<Instant>,
+    wallet_binding: crate::albw_world::wallet::AuthorityBinding,
+    wallet_host: Option<crate::albw_world::wallet::WalletHost>,
+    wallet_client: Option<crate::albw_world::wallet::WalletClient>,
+    wallet_paused_inbox: VecDeque<(Mac, crate::albw_world::wallet::WalletMsg)>,
+    wallet_paused_outbox: VecDeque<crate::albw_world::wallet::WalletMsg>,
     /// chests, doors, items and hearts shared with the others.
     progress: crate::albw_prog::Progress,
+    deferred_progress: VecDeque<crate::albw_prog::ProgEvent>,
+    deferred_progress_seen: HashSet<(u32, u32)>,
     /// the players told this one's progress so far, by their tag.
     prog_told: HashSet<u32>,
+    next_snap_epoch: u64,
+    snap_capable: HashSet<Mac>,
+    outgoing_snaps: HashMap<u32, OutgoingSnap>,
+    incoming_snaps: HashMap<Mac, IncomingSnap>,
+    pending_snap_frames: VecDeque<SnapFrame>,
+    assembled_snaps: VecDeque<(Mac, u32, u64, Vec<u8>)>,
+    snap_requests_pending: HashMap<u32, u8>,
+    prog_legacy_wait: HashMap<u32, Instant>,
+    prog_high_water: BTreeMap<u32, (u32, u64)>,
+    prog_high_water_tick: u64,
+    last_applied_snap_epoch: HashMap<u32, (u64, u64)>,
+    snap_last_paused_at: Option<Instant>,
     last_prog_trace: crate::albw_prog::ProgCounters,
     /// synchronized enemies and bosses in the current room.
     enemies: crate::albw_enemy::Enemies,
@@ -1345,6 +1712,7 @@ pub struct Coop {
     bump_traced: u32,
     /// standing, fallen or spectating.
     lives: Lives,
+    living_peer_grace: HashMap<Mac, Instant>,
     /// a warp after the Link the spectator watches.
     life_warp: Option<PositionAnchor>,
     /// the spectator's game takes no buttons.
@@ -1576,18 +1944,635 @@ impl Coop {
         }
     }
 
+    fn is_cosmetic_world_change(change: &crate::albw_world::WorldChange) -> bool {
+        use crate::albw_world::WorldChange;
+        matches!(
+            change,
+            WorldChange::Break { .. }
+                | WorldChange::Drop { .. }
+                | WorldChange::Gone { .. }
+                | WorldChange::Prop { .. }
+                | WorldChange::PushBlock { .. }
+                | WorldChange::Heal { .. }
+        )
+    }
+
+    fn collect_acks(peers: &HashMap<Mac, Peer>, cursor: usize, select: impl Fn(&Peer) -> u32) -> Vec<(u32, u32)> {
+        let mut eligible: Vec<(Mac, u32, u32)> = peers
+            .iter()
+            .filter_map(|(&mac, peer)| {
+                let id = select(peer);
+                (id > 0).then_some((mac, peer.sender_tag?, id))
+            })
+            .collect();
+        if eligible.is_empty() {
+            return Vec::new();
+        }
+        eligible.sort_by_key(|(mac, _, _)| *mac);
+        let len = eligible.len();
+        let start = cursor % len;
+        let take = len.min(8);
+        (0..take)
+            .map(|offset| {
+                let (_, tag, id) = eligible[(start + offset) % len];
+                (tag, id)
+            })
+            .collect()
+    }
+
+    fn any_pending_ack(&self) -> bool {
+        self.peers.values().any(|peer| {
+            peer.sender_tag.is_some()
+                && (peer.last_seen_event_id > 0
+                    || peer.last_seen_effect_id > 0
+                    || peer.last_seen_sound_id > 0
+                    || peer.last_seen_world_id > 0)
+        })
+    }
+
+    fn evict_silent_peers(&mut self, now: Instant) {
+        let mut evicted_tags = Vec::new();
+        let mut evicted_living = Vec::new();
+        let mut evicted_macs = Vec::new();
+        self.peers.retain(|&mac, peer| {
+            let keep = now.saturating_duration_since(peer.heard) < SILENT;
+            if !keep {
+                evicted_macs.push(mac);
+                if let Some(tag) = peer.sender_tag {
+                    evicted_tags.push(tag);
+                }
+                if peer.life == Life::Alive {
+                    evicted_living.push(mac);
+                }
+            }
+            keep
+        });
+        for mac in evicted_macs {
+            self.snap_capable.remove(&mac);
+            if self.incoming_snaps.get(&mac).is_some_and(|inc| !inc.done) {
+                self.incoming_snaps.remove(&mac);
+            }
+        }
+        for mac in evicted_living {
+            self.living_peer_grace.insert(mac, now);
+        }
+        self.living_peer_grace.retain(|_, lost_at| now.saturating_duration_since(*lost_at) < LIVING_PEER_DROP_GRACE);
+        for tag in evicted_tags {
+            if !self.peers.values().any(|peer| peer.sender_tag == Some(tag)) {
+                self.prog_told.remove(&tag);
+                self.outgoing_snaps.remove(&tag);
+                self.prog_legacy_wait.remove(&tag);
+                self.snap_requests_pending.remove(&tag);
+            }
+        }
+    }
+
+    fn shift_snap_timers(&mut self, dt: Duration) {
+        if dt.is_zero() {
+            return;
+        }
+        for out in self.outgoing_snaps.values_mut() {
+            if let Some(sent) = out.last_sent_at.as_mut() {
+                *sent += dt;
+            }
+            out.last_ack_at += dt;
+        }
+        for inc in self.incoming_snaps.values_mut() {
+            inc.last_activity += dt;
+            if let Some(ack) = inc.last_ack_at.as_mut() {
+                *ack += dt;
+            }
+        }
+        for started in self.prog_legacy_wait.values_mut() {
+            *started += dt;
+        }
+    }
+
+    fn enqueue_snap_frame(&mut self, frame: SnapFrame) {
+        if !frame.sane() {
+            return;
+        }
+        if self.pending_snap_frames.len() >= SNAP_PENDING_CAP {
+            self.pending_snap_frames.pop_front();
+        }
+        self.pending_snap_frames.push_back(frame);
+    }
+
+    fn request_snapshot_retry(&mut self, target_tag: u32) {
+        let count = self.snap_requests_pending.entry(target_tag).or_insert(0);
+        if *count >= SNAP_MAX_REQ_RETRIES {
+            return;
+        }
+        *count += 1;
+        self.enqueue_snap_frame(SnapFrame::Request { target_tag });
+    }
+
+    fn start_outgoing_snap(&mut self, target_tag: u32, now: Instant) {
+        if !self.progress.attached() {
+            return;
+        }
+        self.next_snap_epoch = self.next_snap_epoch.wrapping_add(1).max(1);
+        let epoch = self.next_snap_epoch;
+        let Some(bytes) = self.progress.build_snapshot(epoch) else {
+            return;
+        };
+        if bytes.is_empty() || bytes.len() > crate::albw_prog::SNAPSHOT_MAX_BYTES {
+            return;
+        }
+        let crc32 = crate::albw_prog::crc32(&bytes);
+        let chunk_count = bytes.len().div_ceil(SNAP_CHUNK_MAX) as u16;
+        self.outgoing_snaps.insert(
+            target_tag,
+            OutgoingSnap {
+                epoch,
+                bytes,
+                crc32,
+                chunk_count,
+                next_idx: 0,
+                resend_queue: VecDeque::new(),
+                acked_up_to: 0,
+                retries: 0,
+                last_sent_at: None,
+                last_ack_at: now,
+                done: false,
+            },
+        );
+    }
+
+    fn make_chunk_frame(target_tag: u32, out: &OutgoingSnap, idx: u16) -> Option<SnapFrame> {
+        let start = idx as usize * SNAP_CHUNK_MAX;
+        let end = (start + SNAP_CHUNK_MAX).min(out.bytes.len());
+        if start >= end {
+            return None;
+        }
+        Some(SnapFrame::Chunk {
+            target_tag,
+            epoch: out.epoch,
+            chunk_idx: idx,
+            chunk_count: out.chunk_count,
+            total_len: out.bytes.len() as u32,
+            crc32: out.crc32,
+            data: out.bytes[start..end].to_vec(),
+        })
+    }
+
+    fn next_outgoing_snap_frame(&mut self, now: Instant) -> Option<SnapFrame> {
+        if let Some(frame) = self.pending_snap_frames.pop_front() {
+            return Some(frame);
+        }
+        let active_tags: HashSet<u32> = self.peers.values().filter_map(|p| p.sender_tag).collect();
+        self.outgoing_snaps.retain(|tag, out| !out.done && active_tags.contains(tag) && now.saturating_duration_since(out.last_ack_at) < SNAP_TRANSFER_TIMEOUT);
+        let mut tags: Vec<u32> = self.outgoing_snaps.keys().copied().collect();
+        tags.sort_unstable();
+        let mut drop_tags = Vec::new();
+        let mut chosen = None;
+        for tag in tags {
+            let Some(out) = self.outgoing_snaps.get_mut(&tag) else { continue };
+            if let Some(idx) = out.resend_queue.pop_front() {
+                if let Some(frame) = Self::make_chunk_frame(tag, out, idx) {
+                    out.last_sent_at = Some(now);
+                    chosen = Some(frame);
+                    break;
+                }
+            }
+            if out.next_idx < out.chunk_count {
+                let idx = out.next_idx;
+                out.next_idx += 1;
+                if let Some(frame) = Self::make_chunk_frame(tag, out, idx) {
+                    out.last_sent_at = Some(now);
+                    chosen = Some(frame);
+                    break;
+                }
+            }
+            if out.acked_up_to < out.chunk_count && out.last_sent_at.is_none_or(|t| now.saturating_duration_since(t) >= SNAP_CHUNK_RESEND) {
+                if out.retries >= SNAP_MAX_RETRIES {
+                    drop_tags.push(tag);
+                    continue;
+                }
+                out.retries += 1;
+                for idx in out.acked_up_to..out.chunk_count {
+                    out.resend_queue.push_back(idx);
+                }
+                if let Some(idx) = out.resend_queue.pop_front() {
+                    if let Some(frame) = Self::make_chunk_frame(tag, out, idx) {
+                        out.last_sent_at = Some(now);
+                        chosen = Some(frame);
+                        break;
+                    }
+                }
+            }
+        }
+        for tag in drop_tags {
+            self.outgoing_snaps.remove(&tag);
+        }
+        chosen
+    }
+
+    fn build_snap_control_packet(&mut self, program: u64) -> Packet {
+        let sender_tag = self.ensure_sender_tag();
+        let colour = self.last_packet.as_ref().map_or(0, |p| p.colour);
+        Packet {
+            protocol: PROTOCOL,
+            program,
+            sequence: self.sequence,
+            frame: self.emulated_frame,
+            sender_tag,
+            colour,
+            pose: None,
+            anim_events: Vec::new(),
+            anim_acks: Vec::new(),
+            effects: Vec::new(),
+            effect_events: Vec::new(),
+            effect_acks: Vec::new(),
+            sound_events: Vec::new(),
+            sound_acks: Vec::new(),
+            world_events: Vec::new(),
+            world_acks: Vec::new(),
+            wallet_msgs: Vec::new(),
+            resources: None,
+            pushes: Vec::new(),
+            life: self.lives.life.wire(),
+            revive: self.lives.revive,
+            painting: None,
+            enemies: Vec::new(),
+            tools: Vec::new(),
+            projectiles: Vec::new(),
+            push_blocks: Vec::new(),
+            boss_arena: None,
+        }
+    }
+
+    fn handle_snap_frame(&mut self, from: Mac, sender_tag: u32, frame: SnapFrame, now: Instant) {
+        self.snap_capable.insert(from);
+        self.prog_legacy_wait.remove(&sender_tag);
+        let my_tag = self.ensure_sender_tag();
+        let target_tag = match &frame {
+            SnapFrame::Request { target_tag } | SnapFrame::Chunk { target_tag, .. } | SnapFrame::Ack { target_tag, .. } => *target_tag,
+        };
+        if target_tag != my_tag {
+            return;
+        }
+        match frame {
+            SnapFrame::Request { .. } => {
+                let already_queued = self
+                    .outgoing_snaps
+                    .get(&sender_tag)
+                    .is_some_and(|out| out.next_idx == 0 && out.last_sent_at.is_none());
+                if !already_queued {
+                    self.start_outgoing_snap(sender_tag, now);
+                }
+            }
+            SnapFrame::Ack { epoch, received_up_to, missing, done, .. } => {
+                let mut remove = false;
+                if let Some(out) = self.outgoing_snaps.get_mut(&sender_tag) {
+                    if out.epoch == epoch {
+                        out.last_ack_at = now;
+                        if done {
+                            out.done = true;
+                            remove = true;
+                        } else {
+                            let clamped = received_up_to.min(out.chunk_count);
+                            if clamped > out.acked_up_to {
+                                out.acked_up_to = clamped;
+                                out.retries = 0;
+                            }
+                            out.resend_queue.retain(|&idx| idx >= out.acked_up_to);
+                            for idx in missing {
+                                if idx < out.chunk_count && idx >= out.acked_up_to && !out.resend_queue.contains(&idx) && out.resend_queue.len() < out.chunk_count as usize {
+                                    out.resend_queue.push_back(idx);
+                                }
+                            }
+                        }
+                    }
+                }
+                if remove {
+                    self.outgoing_snaps.remove(&sender_tag);
+                }
+            }
+            SnapFrame::Chunk { epoch, chunk_idx, chunk_count, total_len, crc32, data, .. } => {
+                if let Some(&(applied_epoch, _)) = self.last_applied_snap_epoch.get(&sender_tag) {
+                    if epoch < applied_epoch {
+                        return;
+                    }
+                    if epoch == applied_epoch {
+                        self.enqueue_snap_frame(SnapFrame::Ack {
+                            target_tag: sender_tag,
+                            epoch,
+                            received_up_to: chunk_count,
+                            missing: Vec::new(),
+                            done: true,
+                        });
+                        return;
+                    }
+                }
+                let reset = match self.incoming_snaps.get(&from) {
+                    Some(existing) if existing.sender_tag == sender_tag && existing.epoch > epoch => return,
+                    Some(existing) if existing.sender_tag == sender_tag && existing.epoch == epoch => {
+                        if existing.chunk_count != chunk_count || existing.total_len != total_len || existing.crc32 != crc32 {
+                            self.incoming_snaps.remove(&from);
+                            self.pending_snap_frames.retain(|f| !matches!(f, SnapFrame::Ack { target_tag, epoch: ack_epoch, .. } if *target_tag == sender_tag && *ack_epoch == epoch));
+                            self.request_snapshot_retry(sender_tag);
+                            return;
+                        }
+                        false
+                    }
+                    _ => true,
+                };
+                if reset {
+                    self.incoming_snaps.insert(
+                        from,
+                        IncomingSnap {
+                            sender_tag,
+                            epoch,
+                            total_len,
+                            crc32,
+                            chunk_count,
+                            chunks: vec![None; chunk_count as usize],
+                            received_count: 0,
+                            max_received_idx: 0,
+                            last_activity: now,
+                            last_ack_at: None,
+                            done: false,
+                        },
+                    );
+                }
+                let (completed, ack_frame, bad_crc) = {
+                    let Some(inc) = self.incoming_snaps.get_mut(&from) else { return };
+                    inc.last_activity = now;
+                    if inc.done {
+                        (
+                            None,
+                            Some(SnapFrame::Ack {
+                                target_tag: sender_tag,
+                                epoch: inc.epoch,
+                                received_up_to: inc.chunk_count,
+                                missing: Vec::new(),
+                                done: true,
+                            }),
+                            false,
+                        )
+                    } else {
+                        if inc.chunks[chunk_idx as usize].is_none() {
+                            inc.chunks[chunk_idx as usize] = Some(data);
+                            inc.received_count += 1;
+                            inc.max_received_idx = inc.max_received_idx.max(chunk_idx);
+                        }
+                        if inc.received_count == inc.chunk_count {
+                            let mut assembled = Vec::with_capacity(inc.total_len as usize);
+                            for chunk in inc.chunks.iter().flatten() {
+                                assembled.extend_from_slice(chunk);
+                            }
+                            if assembled.len() == inc.total_len as usize && crate::albw_prog::crc32(&assembled) == inc.crc32 {
+                                inc.done = true;
+                                inc.chunks.clear();
+                                inc.last_ack_at = Some(now);
+                                (
+                                    Some(assembled),
+                                    Some(SnapFrame::Ack {
+                                        target_tag: sender_tag,
+                                        epoch: inc.epoch,
+                                        received_up_to: inc.chunk_count,
+                                        missing: Vec::new(),
+                                        done: true,
+                                    }),
+                                    false,
+                                )
+                            } else {
+                                (None, None, true)
+                            }
+                        } else {
+                            let mut received_up_to = 0u16;
+                            while (received_up_to as usize) < inc.chunks.len() && inc.chunks[received_up_to as usize].is_some() {
+                                received_up_to += 1;
+                            }
+                            let missing: Vec<u16> = (received_up_to..=inc.max_received_idx)
+                                .filter(|&i| inc.chunks[i as usize].is_none())
+                                .take(SNAP_MISSING_CAP)
+                                .collect();
+                            let gap_due = !missing.is_empty() && inc.last_ack_at.is_none_or(|t| now.saturating_duration_since(t) >= SNAP_ACK_GAP_INTERVAL);
+                            let periodic_due = inc.last_ack_at.is_none_or(|t| now.saturating_duration_since(t) >= SNAP_ACK_INTERVAL) || inc.received_count.is_multiple_of(4);
+                            let ack = (gap_due || periodic_due).then(|| {
+                                inc.last_ack_at = Some(now);
+                                SnapFrame::Ack {
+                                    target_tag: sender_tag,
+                                    epoch: inc.epoch,
+                                    received_up_to,
+                                    missing,
+                                    done: false,
+                                }
+                            });
+                            (None, ack, false)
+                        }
+                    }
+                };
+                if bad_crc {
+                    self.incoming_snaps.remove(&from);
+                    self.pending_snap_frames.retain(|f| !matches!(f, SnapFrame::Ack { target_tag, epoch: ack_epoch, .. } if *target_tag == sender_tag && *ack_epoch == epoch));
+                    self.request_snapshot_retry(sender_tag);
+                    return;
+                }
+                if let Some(assembled) = completed {
+                    self.snap_requests_pending.remove(&sender_tag);
+                    self.assembled_snaps.retain(|(m, t, _, _)| !(*m == from && *t == sender_tag));
+                    if self.assembled_snaps.len() >= SNAP_ASSEMBLED_CAP {
+                        self.assembled_snaps.pop_front();
+                    }
+                    self.assembled_snaps.push_back((from, sender_tag, epoch, assembled));
+                }
+                if let Some(ack) = ack_frame {
+                    self.enqueue_snap_frame(ack);
+                }
+            }
+        }
+    }
+
+    fn active_cursor_tags(&self) -> Vec<u32> {
+        let mut tags = Vec::with_capacity(self.peers.len() + 1);
+        if self.sender_tag != 0 {
+            tags.push(self.sender_tag);
+        }
+        for peer in self.peers.values() {
+            if let Some(tag) = peer.sender_tag.filter(|&t| t != 0) {
+                if !tags.contains(&tag) {
+                    tags.push(tag);
+                }
+            }
+        }
+        tags
+    }
+
+    fn next_cursor_tick(&mut self) -> u64 {
+        self.prog_high_water_tick = self.prog_high_water_tick.wrapping_add(1).max(1);
+        self.prog_high_water_tick
+    }
+
+    fn is_stale_snap_epoch(&self, sender_tag: u32, epoch: u64) -> bool {
+        self.last_applied_snap_epoch.get(&sender_tag).is_some_and(|&(applied, _)| epoch <= applied)
+    }
+
+    fn record_applied_snap_epoch(&mut self, sender_tag: u32, epoch: u64) {
+        if sender_tag == 0 || epoch == 0 {
+            return;
+        }
+        let tick = self.next_cursor_tick();
+        self.last_applied_snap_epoch
+            .entry(sender_tag)
+            .and_modify(|(cur_epoch, cur_tick)| {
+                *cur_epoch = (*cur_epoch).max(epoch);
+                *cur_tick = tick;
+            })
+            .or_insert((epoch, tick));
+        if self.last_applied_snap_epoch.len() > SNAP_HIGH_WATER_CAP {
+            let pinned: HashSet<u32> = self.active_cursor_tags().into_iter().collect();
+            while self.last_applied_snap_epoch.len() > SNAP_HIGH_WATER_CAP {
+                let drop_key = self
+                    .last_applied_snap_epoch
+                    .iter()
+                    .filter(|(k, _)| !pinned.contains(k))
+                    .min_by_key(|(&k, &(_, t))| (t, k))
+                    .map(|(&k, _)| k);
+                let Some(key) = drop_key else { break };
+                self.last_applied_snap_epoch.remove(&key);
+            }
+        }
+    }
+
+    fn high_water_id(&self, tag: u32) -> Option<u32> {
+        self.prog_high_water.get(&tag).map(|&(id, _)| id)
+    }
+
+    fn record_high_water(&mut self, tag: u32, id: u32) {
+        if tag == 0 || id == 0 {
+            return;
+        }
+        let tick = self.next_cursor_tick();
+        self.prog_high_water
+            .entry(tag)
+            .and_modify(|(cur_id, cur_tick)| {
+                *cur_id = (*cur_id).max(id);
+                *cur_tick = tick;
+            })
+            .or_insert((id, tick));
+        if self.prog_high_water.len() > SNAP_HIGH_WATER_CAP {
+            let pinned: HashSet<u32> = self.active_cursor_tags().into_iter().collect();
+            while self.prog_high_water.len() > SNAP_HIGH_WATER_CAP {
+                let drop_key = self
+                    .prog_high_water
+                    .iter()
+                    .filter(|(k, _)| !pinned.contains(k))
+                    .min_by_key(|(&k, &(_, t))| (t, k))
+                    .map(|(&k, _)| k);
+                let Some(key) = drop_key else { break };
+                log::warn!("prog: evicting inactive high-water cursor for tag {key}");
+                self.prog_high_water.remove(&key);
+            }
+        }
+    }
+
+    fn maintain_incoming_snaps(&mut self, now: Instant) {
+        let mut retry_tags = Vec::new();
+        self.incoming_snaps.retain(|_, inc| {
+            if inc.done {
+                return true;
+            }
+            let alive = now.saturating_duration_since(inc.last_activity) < SNAP_TRANSFER_TIMEOUT;
+            if !alive {
+                retry_tags.push(inc.sender_tag);
+            }
+            alive
+        });
+        for tag in retry_tags {
+            self.request_snapshot_retry(tag);
+        }
+    }
+
+    fn has_active_incoming_snap(&self) -> bool {
+        self.incoming_snaps.values().any(|inc| !inc.done)
+    }
+
+    fn suppress_ravio_reclaim(&mut self, now: Instant, mates: &[Mate]) -> bool {
+        self.living_peer_grace.retain(|_, lost_at| now.saturating_duration_since(*lost_at) < LIVING_PEER_DROP_GRACE);
+        crate::albw_life::suppress_reclaim_with_grace(self.lives.life, mates, !self.living_peer_grace.is_empty())
+    }
+
+    fn defer_progress(&mut self, step: crate::albw_prog::ProgEvent) -> bool {
+        let key = (step.sender, step.id);
+        if self.deferred_progress_seen.contains(&key) {
+            return true;
+        }
+        if self.deferred_progress.len() >= DEFERRED_PROGRESS_CAP {
+            return false;
+        }
+        self.deferred_progress_seen.insert(key);
+        self.deferred_progress.push_back(step);
+        true
+    }
+
+    fn flush_deferred_progress(&mut self) {
+        if !self.progress.attached() || self.has_active_incoming_snap() {
+            return;
+        }
+        let standing = self.lives.standing();
+        while self.progress.probe().queue_len < PROGRESS_QUEUE_FEED_LIMIT {
+            let Some(step) = self.deferred_progress.pop_front() else {
+                break;
+            };
+            if self.high_water_id(step.sender).is_some_and(|hi| step.id <= hi) {
+                continue;
+            }
+            self.progress.apply(&step, standing);
+            self.record_high_water(step.sender, step.id);
+        }
+        if self.deferred_progress.is_empty() {
+            self.deferred_progress_seen.clear();
+        }
+    }
+
+    fn ingest_world_events(&mut self, from: Mac, events: &[WorldEvent]) {
+        for ev in events {
+            let last_seen = self.peers.get(&from).map_or(0, |peer| peer.last_seen_world_id);
+            if ev.id <= last_seen {
+                continue;
+            }
+            if let crate::albw_world::WorldChange::Progress(step) = &ev.change {
+                if !self.defer_progress(*step) {
+                    break;
+                }
+                if let Some(peer) = self.peers.get_mut(&from) {
+                    peer.last_seen_world_id = ev.id;
+                }
+                continue;
+            }
+            let Some(peer) = self.peers.get_mut(&from) else { break };
+            if peer.world_inbox.len() >= WORLD_INBOX_CAP {
+                if let Some(idx) = peer.world_inbox.iter().position(|queued| Self::is_cosmetic_world_change(&queued.change)) {
+                    peer.world_inbox.remove(idx);
+                } else if peer.world_inbox.len() >= WORLD_INBOX_PRIORITY_CAP {
+                    break;
+                }
+            }
+            peer.world_inbox.push_back(ev.clone());
+            peer.last_seen_world_id = ev.id;
+        }
+    }
+
     fn queue_world(&mut self, course: u8, stage: u32, change: crate::albw_world::WorldChange) {
         self.next_world_event_id = self.next_world_event_id.wrapping_add(1).max(1);
         self.pending_world_events.push_back(WorldEvent { id: self.next_world_event_id, course, stage, change });
-        while self.pending_world_events.len() > 2048 {
-            self.pending_world_events.pop_front();
+        while self.pending_world_events.len() > PENDING_WORLD_CAP {
+            match self.pending_world_events.iter().position(|ev| !matches!(ev.change, crate::albw_world::WorldChange::Progress(_))) {
+                Some(idx) => {
+                    self.pending_world_events.remove(idx);
+                }
+                None => break,
+            }
         }
     }
 
     /// the world's frame: what changed here goes to the others, what the
     /// others changed in this room to the game, and a player who just came
     /// in is told what is gone and what lies about.
-    fn world_frame(&mut self, memory: &mut Memory, snap: &AlbwSnapshot, linear_base: u32, reference: Option<Mac>, me: Mac) {
+    fn world_frame(&mut self, memory: &mut Memory, snap: &AlbwSnapshot, linear_base: u32, now: Instant) {
         self.world.trace = self.debug.trace_world;
         if snap.in_game && snap.hook_version >= HOOK_WORLD {
             if let Some((block, reset)) = ensure_world_block(memory, linear_base) {
@@ -1605,14 +2590,18 @@ impl Coop {
             .collect();
         let tag = self.ensure_sender_tag();
         let changes = self.world.frame(memory, snap, tag, &walkers);
+        self.wallet_frame(memory, snap, &changes, now);
         // what a fallen Link's game does is not the group's: the hidden one
         // rides the living and would take their drops twice
         if self.lives.standing() {
             for change in changes {
+                if matches!(change, crate::albw_world::WorldChange::Wallet { .. }) {
+                    continue;
+                }
                 self.queue_world(snap.course, snap.stage, change);
             }
         }
-        self.progress_frame(memory, snap, linear_base, tag);
+        self.progress_frame(memory, snap, linear_base, tag, now);
         self.enemies.trace = self.debug.trace_enemy;
         if crate::albw_enemy::enabled() && snap.in_game && snap.hook_version >= crate::albw_enemy::HOOK_ENEMY {
             if let Some((block, reset)) = ensure_enemy_block(memory, linear_base) {
@@ -1633,6 +2622,8 @@ impl Coop {
             if let crate::albw_world::WorldChange::Progress(step) = &event.change {
                 if self.progress.attached() {
                     self.progress.apply(step, self.lives.standing());
+                } else {
+                    self.defer_progress(*step);
                 }
                 continue;
             }
@@ -1646,19 +2637,6 @@ impl Coop {
                 continue;
             }
             self.world.apply(memory, snap, event);
-        }
-        // the wallet is the group's: once a session, each takes the rupees of
-        // the room's first member, then every gain and spending goes to all
-        if let (Some(reference), Some(mine)) = (reference.filter(|reference| *reference != me), self.world.wallet()) {
-            if let Some((tag, theirs)) = self.peers.get(&reference).and_then(|peer| Some((peer.sender_tag?, peer.wallet?))) {
-                if snap.in_game && !snap.scene_pending && self.world.attached() && self.wallet_aligned.insert(tag) {
-                    let delta = theirs as i32 - mine as i32;
-                    log::info!("co-op: the wallet is the group's, {mine} rupees become {theirs}");
-                    if delta != 0 {
-                        self.world.reward(&crate::albw_world::WorldChange::Wallet { delta });
-                    }
-                }
-            }
         }
         if arrived && snap.in_game && !snap.scene_pending && self.world.attached() {
             for change in self.world.snapshot() {
@@ -1711,7 +2689,7 @@ impl Coop {
 
     /// the shared progression's frame: what this game progressed goes to the
     /// others, and a player heard for the first time is told all of it.
-    fn progress_frame(&mut self, memory: &mut Memory, snap: &AlbwSnapshot, linear_base: u32, tag: u32) {
+    fn progress_frame(&mut self, memory: &mut Memory, snap: &AlbwSnapshot, linear_base: u32, tag: u32, now: Instant) {
         use crate::albw_world::WorldChange;
         self.progress.trace = self.debug.trace_prog;
         if crate::albw_prog::wanted() && snap.in_game && snap.hook_version >= crate::albw_prog::HOOK_PROG {
@@ -1722,15 +2700,76 @@ impl Coop {
         if !self.progress.attached() {
             return;
         }
+        self.progress.start_resources(memory, snap, self.wallet_binding);
+        let active_tags = self.active_cursor_tags();
+        self.progress.set_active_cursor_tags(&active_tags);
+        let mates = self.mates();
+        let suppress = self.suppress_ravio_reclaim(now, &mates);
+        self.progress.set_suppress_reclaim(memory, suppress);
+        self.maintain_incoming_snaps(now);
+        while let Some((from, sender_tag, epoch, bytes)) = self.assembled_snaps.pop_front() {
+            if self.is_stale_snap_epoch(sender_tag, epoch) {
+                continue;
+            }
+            match self.progress.apply_snapshot(&bytes) {
+                Ok(cursors) => {
+                    self.record_applied_snap_epoch(sender_tag, epoch);
+                    for (cursor_tag, cursor_id) in cursors {
+                        self.record_high_water(cursor_tag, cursor_id);
+                    }
+                    self.snap_requests_pending.remove(&sender_tag);
+                    if self.debug.trace_prog {
+                        log::info!("prog: applied snapshot epoch {epoch} ({} bytes) from tag {sender_tag}", bytes.len());
+                    }
+                }
+                Err(reason) => {
+                    log::warn!("prog: snapshot epoch {epoch} from tag {sender_tag} rejected: {reason}");
+                    self.incoming_snaps.remove(&from);
+                    self.request_snapshot_retry(sender_tag);
+                }
+            }
+        }
+        self.flush_deferred_progress();
         for step in self.progress.frame(memory, tag, self.lives.standing()) {
+            self.record_high_water(step.sender, step.id);
             self.queue_world(snap.course, snap.stage, WorldChange::Progress(step));
         }
-        let fresh: Vec<u32> = self.peers.values().filter_map(|peer| peer.sender_tag).filter(|tag| !self.prog_told.contains(tag)).collect();
-        if !fresh.is_empty() {
-            self.prog_told.extend(fresh);
+        self.settle_shop();
+        self.progress.finish_resources(memory, snap);
+        let fresh: Vec<(Mac, u32)> = self
+            .peers
+            .iter()
+            .filter_map(|(&mac, peer)| {
+                let peer_tag = peer.sender_tag?;
+                (!self.prog_told.contains(&peer_tag)).then_some((mac, peer_tag))
+            })
+            .collect();
+        for (mac, peer_tag) in fresh {
+            self.prog_told.insert(peer_tag);
+            self.start_outgoing_snap(peer_tag, now);
+            if !self.snap_capable.contains(&mac) {
+                self.prog_legacy_wait.entry(peer_tag).or_insert(now);
+            }
+        }
+        let mut fallback_tags = Vec::new();
+        self.prog_legacy_wait.retain(|&peer_tag, started| {
+            let Some((&mac, _)) = self.peers.iter().find(|(_, p)| p.sender_tag == Some(peer_tag)) else {
+                return false;
+            };
+            if self.snap_capable.contains(&mac) {
+                return false;
+            }
+            if now.saturating_duration_since(*started) >= SNAP_LEGACY_FALLBACK {
+                fallback_tags.push(peer_tag);
+                return false;
+            }
+            true
+        });
+        for peer_tag in fallback_tags {
+            self.outgoing_snaps.remove(&peer_tag);
             let told = self.progress.told();
             if self.debug.trace_prog && !told.is_empty() {
-                log::info!("prog: telling {} steps to a player who came", told.len());
+                log::info!("prog: legacy fallback telling {} steps to tag {peer_tag}", told.len());
             }
             for step in told {
                 self.queue_world(snap.course, snap.stage, WorldChange::Progress(step));
@@ -1818,12 +2857,14 @@ impl Coop {
     }
 
     /// a fallen Link spectates the living until a weathervane, see albw_life.
-    fn life_frame(&mut self, memory: &mut Memory, snap: &AlbwSnapshot) {
+    fn life_frame(&mut self, memory: &mut Memory, snap: &AlbwSnapshot, now: Instant) {
         let mates = self.mates();
         let hook = self.supports_spectating(snap);
         let vane = self.lives.standing() && self.lives.vane_activated(memory, snap);
         let told = self.lives.notices.len();
         let step = self.lives.step(snap, &mates, vane, hook);
+        let suppress = self.suppress_ravio_reclaim(now, &mates);
+        self.progress.set_suppress_reclaim(memory, suppress);
         if let Some(block) = self.world.block() {
             write_control(memory, block, step.spectate);
         }
@@ -1851,15 +2892,6 @@ impl Coop {
         }
         let fresh: Vec<Notice> = self.lives.notices.drain(told..).collect();
         for notice in &fresh {
-            if let Notice::RevivedBy(mac) = notice {
-                // back among the living, with the group's wallet
-                if let (Some(theirs), Some(mine)) = (self.peers.get(mac).and_then(|peer| peer.wallet), self.world.wallet()) {
-                    let delta = theirs as i32 - mine as i32;
-                    if delta != 0 {
-                        self.world.reward(&crate::albw_world::WorldChange::Wallet { delta });
-                    }
-                }
-            }
             if self.debug.trace_world {
                 log::info!("life: {notice:?}, now {:?}", self.lives.life);
             }
@@ -2173,34 +3205,16 @@ impl Coop {
         let sender_tag = self.ensure_sender_tag();
         self.sequence = self.sequence.wrapping_add(1);
         let anim_events = self.pending_anim_events.iter().take(8).copied().collect();
-        let anim_acks = self
-            .peers
-            .values()
-            .filter_map(|peer| peer.sender_tag.filter(|_| peer.last_seen_event_id > 0).map(|tag| (tag, peer.last_seen_event_id)))
-            .take(8)
-            .collect();
+        let cursor = self.ack_cursor;
+        let anim_acks = Self::collect_acks(&self.peers, cursor, |peer| peer.last_seen_event_id);
         let effects = if snap.in_game && !snap.scene_pending { self.local_effects.clone() } else { Vec::new() };
         let effect_events = self.pending_effect_events.iter().take(16).cloned().collect();
-        let effect_acks = self
-            .peers
-            .values()
-            .filter_map(|peer| peer.sender_tag.filter(|_| peer.last_seen_effect_id > 0).map(|tag| (tag, peer.last_seen_effect_id)))
-            .take(8)
-            .collect();
+        let effect_acks = Self::collect_acks(&self.peers, cursor, |peer| peer.last_seen_effect_id);
         let sound_events = self.pending_sound_events.iter().take(16).cloned().collect();
-        let sound_acks = self
-            .peers
-            .values()
-            .filter_map(|peer| peer.sender_tag.filter(|_| peer.last_seen_sound_id > 0).map(|tag| (tag, peer.last_seen_sound_id)))
-            .take(8)
-            .collect();
+        let sound_acks = Self::collect_acks(&self.peers, cursor, |peer| peer.last_seen_sound_id);
         let world_events = self.pending_world_events.iter().take(MAX_WORLD_EVENTS).cloned().collect();
-        let world_acks = self
-            .peers
-            .values()
-            .filter_map(|peer| peer.sender_tag.filter(|_| peer.last_seen_world_id > 0).map(|tag| (tag, peer.last_seen_world_id)))
-            .take(8)
-            .collect();
+        let world_acks = Self::collect_acks(&self.peers, cursor, |peer| peer.last_seen_world_id);
+        self.ack_cursor = self.ack_cursor.wrapping_add(8);
         Packet {
             protocol: PROTOCOL,
             program,
@@ -2218,7 +3232,8 @@ impl Coop {
             sound_acks,
             world_events,
             world_acks,
-            wallet: self.world.wallet().filter(|_| snap.in_game && !snap.scene_pending),
+            wallet_msgs: Vec::new(),
+            resources: None,
             pushes: if snap.in_game && self.lives.standing() { self.pushes_out.clone() } else { Vec::new() },
             life: self.lives.life.wire(),
             revive: self.lives.revive,
@@ -2504,36 +3519,79 @@ impl Coop {
         now: Instant,
     ) {
         let Some(room) = room.filter(|room| room.open()) else {
-            if !solo_tunic {
-                self.stop(memory);
-                return;
-            }
-            if self.in_room {
-                self.stop_room(memory);
-            } else if read_u32(memory, COOP_BASE) == Some(COOP_MAGIC)
-                && ((0..SLOTS).any(|slot| read_u32(memory, slot_at(slot) + SLOT_ENABLED) == Some(1))
-                    || read_u32(memory, COOP_EFX_TX).unwrap_or(0) != 0)
-            {
-                self.clear_remote_state(memory);
-            }
-            let snap = AlbwSnapshot::read(memory);
-            let looks = self.prepare_looks(memory, linear_base, &snap, colour);
-            publish(memory, looks[0]);
-            if snap.in_game {
-                self.wall_block = crate::albw_wall::wanted().then(|| ensure_wall_block(memory, linear_base).map(|(block, _)| block)).flatten();
-                if let Some(block) = self.wall_block {
-                    crate::albw_wall::set_enabled(memory, block, crate::albw_wall::enabled());
-                    if crate::albw_wall::enabled() {
-                        self.wall_palette.frame(memory, linear_base, block, snap.player_ptr, colour, [None; SLOTS]);
-                    } else {
-                        self.wall_palette.restore(memory);
-                    }
-                }
-            }
+            self.frame_closed(memory, linear_base, colour, solo_tunic);
             return;
         };
-        self.in_room = true;
+        let incoming = room.take_coop();
+        self.frame_with_packets(memory, linear_base, room, incoming, colour, solo_tunic, bomb_friendly_fire, program, now);
+    }
+
+    pub fn frame_with_packets(
+        &mut self,
+        memory: &mut Memory,
+        linear_base: u32,
+        room: &Connection,
+        incoming: Vec<(Mac, Vec<u8>)>,
+        colour: LinkColour,
+        solo_tunic: bool,
+        bomb_friendly_fire: bool,
+        program: u64,
+        now: Instant,
+    ) {
+        if !room.open() {
+            self.frame_closed(memory, linear_base, colour, solo_tunic);
+            return;
+        }
+        self.frame_open(memory, linear_base, room, incoming, colour, bomb_friendly_fire, program, now);
+    }
+
+    fn frame_closed(&mut self, memory: &mut Memory, linear_base: u32, colour: LinkColour, solo_tunic: bool) {
+        if !solo_tunic {
+            self.stop(memory);
+            return;
+        }
+        if self.in_room {
+            self.stop_room(memory);
+        } else if read_u32(memory, COOP_BASE) == Some(COOP_MAGIC)
+            && ((0..SLOTS).any(|slot| read_u32(memory, slot_at(slot) + SLOT_ENABLED) == Some(1))
+                || read_u32(memory, COOP_EFX_TX).unwrap_or(0) != 0)
+        {
+            self.clear_remote_state(memory);
+        }
         let snap = AlbwSnapshot::read(memory);
+        let looks = self.prepare_looks(memory, linear_base, &snap, colour);
+        publish(memory, looks[0]);
+        if snap.in_game {
+            self.wall_block = crate::albw_wall::wanted().then(|| ensure_wall_block(memory, linear_base).map(|(block, _)| block)).flatten();
+            if let Some(block) = self.wall_block {
+                crate::albw_wall::set_enabled(memory, block, crate::albw_wall::enabled());
+                if crate::albw_wall::enabled() {
+                    self.wall_palette.frame(memory, linear_base, block, snap.player_ptr, colour, [None; SLOTS]);
+                } else {
+                    self.wall_palette.restore(memory);
+                }
+            }
+        }
+    }
+
+    fn frame_open(
+        &mut self,
+        memory: &mut Memory,
+        linear_base: u32,
+        room: &Connection,
+        incoming: Vec<(Mac, Vec<u8>)>,
+        colour: LinkColour,
+        bomb_friendly_fire: bool,
+        program: u64,
+        now: Instant,
+    ) {
+        self.in_room = true;
+        if let Some(prev) = self.snap_last_paused_at.take() {
+            self.shift_snap_timers(now.saturating_duration_since(prev));
+        }
+        let snap = AlbwSnapshot::read(memory);
+        self.bind_wallet(room, &snap);
+        self.wallet_tick(now);
         self.enemies.sync_room(&snap);
         let mut efx_block = None;
         if snap.in_game {
@@ -2595,17 +3653,31 @@ impl Coop {
         };
         if should_send {
             self.last_sent = Some(now);
-            let packet = self.build_packet(memory, &snap, colour, program);
-            let bytes = packet.encode();
-            room.send_coop(bytes.clone());
-            self.last_packet = Some(bytes);
-        }
-        for (from, bytes) in room.take_coop() {
-            if let Some(packet) = Packet::decode(&bytes, program) {
-                self.heard(from, packet, now);
+            let next_snap = self.next_outgoing_snap_frame(now);
+            let mut packet = self.build_packet(memory, &snap, colour, program);
+            self.fill_wallet_packet(&mut packet);
+            packet.resources = self.progress.resources.outbound(now);
+            if let Some((bytes, carried)) = fit_coop_packet_with_snap(&mut packet, next_snap.as_ref()) {
+                if room.send_coop(bytes) {
+                    self.wallet_paused_outbox.drain(..packet.wallet_msgs.len());
+                }
+                packet.wallet_msgs.clear();
+                packet.resources = None;
+                self.last_packet = Some(packet);
+                if let (false, Some(frame)) = (carried, next_snap) {
+                    let mut ctrl = self.build_snap_control_packet(program);
+                    if let Some((ctrl_bytes, true)) = fit_coop_packet_with_snap(&mut ctrl, Some(&frame)) {
+                        room.send_coop(ctrl_bytes);
+                    }
+                }
             }
         }
-        self.peers.retain(|_, peer| now.duration_since(peer.heard) < SILENT);
+        for (from, bytes) in incoming {
+            if let Some((packet, snap_frame)) = Packet::decode_with_snap(&bytes, program) {
+                self.heard_with_snap(from, packet, snap_frame, now);
+            }
+        }
+        self.evict_silent_peers(now);
         self.prune_acked();
         self.assign_slots();
         let looks = self.prepare_looks(memory, linear_base, &snap, colour);
@@ -2613,9 +3685,8 @@ impl Coop {
         for peer in self.peers.values_mut() {
             peer.tick_frame();
         }
-        let reference = room.members().first().map(|member| member.mac);
-        self.world_frame(memory, &snap, linear_base, reference, room.mac());
-        self.life_frame(memory, &snap);
+        self.world_frame(memory, &snap, linear_base, now);
+        self.life_frame(memory, &snap, now);
         self.bump_frame(memory, &snap);
         if !self.told_full && snap.in_game && (0..SLOTS).any(|slot| held_status(memory, slot).contains(&6)) {
             // which of the hook's two checks turned a sword or shield away
@@ -2633,16 +3704,24 @@ impl Coop {
         for slot in 0..SLOTS {
             let pose = self.slots[slot].and_then(|mac| self.peers.get_mut(&mac)).filter(|peer| peer.life != Life::Spectating).and_then(|peer| peer.pose_now().map(|(pose, anim_seq)| (pose, peer.phase(pose), anim_seq)));
             if let Some(block) = self.wall_block {
-                let painting = self.slots[slot]
-                    .and_then(|mac| self.peers.get(&mac))
-                    .filter(|peer| peer.life != Life::Spectating)
-                    .zip(pose.filter(|(pose, ..)| pose.visual.is_some_and(|visual| visual.merged)))
-                    .and_then(|(peer, (pose, ..))| peer.painting_now().map(|painting| (painting.clone(), pose.course, pose.stage)));
+                let painting = if snap.in_game {
+                    self.slots[slot]
+                        .and_then(|mac| self.peers.get(&mac))
+                        .filter(|peer| peer.life != Life::Spectating)
+                        .zip(pose.filter(|(pose, ..)| pose.visual.is_some_and(|visual| visual.merged)))
+                        .and_then(|(peer, (pose, ..))| peer.painting_now().map(|painting| (painting.clone(), pose.course, pose.stage)))
+                } else {
+                    None
+                };
                 self.wall_writers[slot].write(memory, block, slot as u32, painting.as_ref().map(|(painting, course, stage)| (painting, *course, *stage)));
                 self.wall_painted[slot] = painting.is_some();
             }
             match pose {
-                Some((pose, phases, anim_seq)) if pose.visual.is_none_or(|visual| !visual.merged) => {
+                Some((pose, phases, anim_seq)) if snap.in_game && pose.visual.is_none_or(|visual| !visual.merged) => {
+                    if slot == 1 && !ensure_second_body_heap(memory, linear_base) {
+                        clear_slot(memory, slot);
+                        continue;
+                    }
                     write_slot(memory, slot, snap.player_ptr, &pose, looks[slot + 1], phases, anim_seq, self.debug.no_held);
                     if let Some(model) = read_u32(memory, slot_at(slot) + SLOT_MODEL) {
                         write_look(memory, model, pose.visual.and_then(|visual| visual.look), pose.yaw);
@@ -2665,7 +3744,7 @@ impl Coop {
         }
         self.sync_bomb_damage(memory, &snap, bomb_friendly_fire);
         if self.items.attached() {
-            let remote_data: Vec<(u32, Vec<crate::albw_item::HeldTool>, Vec<crate::albw_item::ProjectilePose>)> = if self.debug.no_held {
+            let remote_data: Vec<(u32, Vec<crate::albw_item::HeldTool>, Vec<crate::albw_item::ProjectilePose>)> = if self.debug.no_held || !snap.in_game {
                 Vec::new()
             } else {
                 self.slots
@@ -2708,29 +3787,366 @@ impl Coop {
         self.dyes_ready
     }
 
-    /// while the game waits on its menu, the others keep the player's Link
-    /// where it stands, and are still heard from.
-    pub fn keepalive(&mut self, room: Option<&Connection>, program: u64, now: Instant) {
-        let Some(room) = room.filter(|room| room.open()) else { return };
-        if let Some(bytes) = &self.last_packet {
-            if self.last_sent.is_none_or(|sent| now.duration_since(sent) >= SEND_KEEPALIVE) {
-                self.last_sent = Some(now);
-                room.send_coop(bytes.clone());
-            }
+    /// An unhosted generic LAN server has no wallet authority. The creator
+    /// seeds the ledger only after the save has supplied a real balance.
+    pub fn bind_wallet(&mut self, room: &Connection, snap: &AlbwSnapshot) {
+        if self.wallet_binding != AuthorityBinding::None {
+            return;
         }
-        for (from, bytes) in room.take_coop() {
-            if let Some(packet) = Packet::decode(&bytes, program) {
-                self.heard(from, packet, now);
+        let Some(host_mac) = room.host_mac() else { return };
+        let self_mac = room.mac();
+        if room.is_host() {
+            if !snap.in_game || snap.scene_pending || snap.player_ptr == 0 {
+                return;
             }
+            self.set_wallet_authority(AuthorityBinding::Host { self_mac });
+            let host = self.wallet_host.as_mut().unwrap();
+            // An edit made just before opening the room is already in RAM.
+            let external = crate::albw_world::take_external_wallet_delta(snap.player_ptr);
+            host.ledger.balance = i32::from(snap.rupees).saturating_sub(external).clamp(0, 9999) as u16;
+            host.record_local_cheat_delta(external);
+            self.wallet_ready = true;
+        } else {
+            self.set_wallet_authority(AuthorityBinding::Client { self_mac, host_mac });
         }
-        self.prune_acked();
     }
 
+    /// Keep the host ledger outside emulated state. A guest instead asks
+    /// for the latest balance with its new sender tag.
+    pub fn after_savestate(&mut self) {
+        let binding = self.wallet_binding;
+        let host = self.wallet_host.take();
+        let mut resources = std::mem::take(&mut self.progress.resources);
+        self.forget();
+        if binding.is_host() && resources.active() {
+            resources.after_load();
+            self.progress.resources = resources;
+        }
+        if let Some(mut host) = host {
+            host.rebind_sender(self.ensure_sender_tag());
+            self.wallet_binding = binding;
+            self.wallet_host = Some(host);
+            self.wallet_ready = true;
+            self.on_host_savestate_loaded();
+        } else if binding != AuthorityBinding::None {
+            self.set_wallet_authority(binding);
+        }
+    }
+
+    fn settle_shop(&mut self) {
+        let Some(host) = self.wallet_host.as_mut() else { return };
+        self.progress.resources.settle_sales(host, |msg| {
+            if self.wallet_paused_outbox.len() < WALLET_QUEUE {
+                self.wallet_paused_outbox.push_back(msg);
+            } else {
+                self.wallet_sync_at = None;
+            }
+        });
+    }
+
+    fn wallet_receive(&mut self, from: Mac, msgs: &[WalletMsg]) {
+        if self.wallet_binding.is_host() {
+            for msg in msgs {
+                if matches!(msg, WalletMsg::Request(_) | WalletMsg::ResyncRequest { .. })
+                    && self.wallet_paused_inbox.len() < WALLET_QUEUE {
+                    self.wallet_paused_inbox.push_back((from, *msg));
+                }
+            }
+        } else if self.wallet_binding.host_mac() == Some(from) {
+            let Some(client) = &mut self.wallet_client else { return };
+            for &msg in msgs {
+                let previous_epoch = client.epoch;
+                if let Ok(plan) = client.on_authoritative_msg(from, msg) {
+                    if client.epoch != previous_epoch {
+                        self.wallet_paused_outbox.clear();
+                    }
+                    if matches!(msg, WalletMsg::Resync { epoch, .. } if epoch == client.epoch) {
+                        self.wallet_ready = true;
+                    }
+                    if plan.resync_requested {
+                        self.wallet_sync_at = None;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Runs on the menu clock too. Keep room for both replies to a stale
+    /// request and never discard a transaction just because a packet is full.
+    fn wallet_tick(&mut self, now: Instant) {
+        let replies = self.arbitrate_wallet_paused();
+        self.wallet_paused_outbox.extend(replies);
+        let sync = self.wallet_sync_at.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(2));
+        if sync && self.wallet_paused_outbox.len() < WALLET_QUEUE {
+            if let Some(host) = &self.wallet_host {
+                self.wallet_paused_outbox.push_back(host.ledger.build_resync(ResyncReason::Reconnect));
+            } else if let Some(client) = &self.wallet_client {
+                // Initial alignment and repair after an outbox/receive overflow.
+                if !self.wallet_ready || self.wallet_sync_at.is_none() {
+                    self.wallet_paused_outbox.push_back(client.resync_request());
+                }
+            }
+            self.wallet_sync_at = Some(now);
+        }
+        if let Some(client) = &mut self.wallet_client {
+            if self.wallet_paused_outbox.is_empty() {
+                self.wallet_paused_outbox.extend(client.poll_retransmits(now));
+            }
+        }
+    }
+
+    fn fill_wallet_packet(&self, packet: &mut Packet) {
+        packet.wallet_msgs = self.wallet_paused_outbox.iter().take(WALLET_BATCH).copied().collect();
+    }
+
+    fn wallet_frame(&mut self, memory: &mut Memory, snap: &AlbwSnapshot, changes: &[crate::albw_world::WorldChange], now: Instant) {
+        use crate::albw_world::WorldChange;
+        if !snap.in_game || snap.scene_pending || !self.world.attached() {
+            return;
+        }
+        let external = self.world.observed_external_delta();
+        if let Some(host) = &mut self.wallet_host {
+            host.record_local_cheat_delta(external);
+        }
+        if let Some(client) = &mut self.wallet_client {
+            client.record_local_cheat_delta(external);
+        }
+        if !self.lives.standing() {
+            return;
+        }
+        // Only associate an unambiguous disappearance on the same tick.
+        // Combined gains and shops must not consume an unrelated drop ID.
+        let mut origins = changes.iter().filter_map(|change| match change {
+            WorldChange::Gone { origin } => self.world.drop_rupee_source(*origin),
+            _ => None,
+        });
+        let source = origins.next().filter(|_| origins.next().is_none());
+        for change in changes {
+            let WorldChange::Wallet { delta } = *change else { continue };
+            let source = if delta > 0 { source } else { None };
+            let msg = if let Some(host) = &mut self.wallet_host {
+                host.on_local_host_wallet_delta(delta, source)
+            } else if let Some(client) = &mut self.wallet_client {
+                client.record_gameplay_delta(delta, source, now)
+            } else {
+                None
+            };
+            if let Some(msg) = msg {
+                if self.wallet_paused_outbox.len() < WALLET_QUEUE {
+                    self.wallet_paused_outbox.push_back(msg);
+                } else {
+                    self.wallet_sync_at = None;
+                }
+            }
+        }
+        if !self.wallet_ready {
+            return;
+        }
+        let correction = if let Some(host) = &mut self.wallet_host {
+            host.plan_host_ram_reconcile(snap.rupees)
+        } else if let Some(client) = &self.wallet_client {
+            client.plan_resync_ram_correction(snap.rupees)
+        } else {
+            return;
+        };
+        self.world.reconcile_wallet(memory, correction);
+    }
+
+    fn set_wallet_authority(&mut self, binding: crate::albw_world::wallet::AuthorityBinding) {
+        use crate::albw_world::wallet::{AuthorityBinding, WalletClient, WalletHost};
+        let tag = self.ensure_sender_tag();
+        let cur_balance = self.world.wallet().unwrap_or(0);
+        self.wallet_binding = binding;
+        self.wallet_ready = false;
+        self.wallet_sync_at = None;
+        self.wallet_paused_inbox.clear();
+        self.wallet_paused_outbox.clear();
+        match binding {
+            AuthorityBinding::None => {
+                self.wallet_host = None;
+                self.wallet_client = None;
+            }
+            AuthorityBinding::Host { .. } => {
+                match self.wallet_host.as_mut() {
+                    Some(host) => host.set_binding(binding),
+                    None => self.wallet_host = Some(WalletHost::new(binding, cur_balance, tag)),
+                }
+                self.wallet_client = None;
+            }
+            AuthorityBinding::Client { .. } => {
+                self.wallet_host = None;
+                match self.wallet_client.as_mut() {
+                    Some(client) => client.set_binding(binding),
+                    None => self.wallet_client = Some(WalletClient::new(binding, tag, cur_balance)),
+                }
+            }
+        }
+    }
+
+    fn on_host_savestate_loaded(&mut self) -> Option<crate::albw_world::wallet::WalletMsg> {
+        let msg = self.wallet_host.as_mut()?.on_host_savestate_loaded().ok()?;
+        self.wallet_paused_outbox.push_back(msg.clone());
+        Some(msg)
+    }
+
+    fn arbitrate_wallet_paused(&mut self) -> Vec<crate::albw_world::wallet::WalletMsg> {
+        let Some(host) = self.wallet_host.as_mut() else {
+            self.wallet_paused_inbox.clear();
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        while self.wallet_paused_outbox.len() + out.len() + 2 <= WALLET_QUEUE {
+            let Some((from_mac, msg)) = self.wallet_paused_inbox.pop_front() else { break };
+            if let Ok(replies) = host.handle_msg(from_mac, msg) {
+                out.extend(replies);
+            }
+        }
+        out
+    }
+
+    fn build_keepalive_packet(&mut self, program: u64) -> Option<Packet> {
+        let sender_tag = self.ensure_sender_tag();
+        let cursor = self.ack_cursor;
+        let anim_acks = Self::collect_acks(&self.peers, cursor, |peer| peer.last_seen_event_id);
+        let effect_acks = Self::collect_acks(&self.peers, cursor, |peer| peer.last_seen_effect_id);
+        let sound_acks = Self::collect_acks(&self.peers, cursor, |peer| peer.last_seen_sound_id);
+        let world_acks = Self::collect_acks(&self.peers, cursor, |peer| peer.last_seen_world_id);
+        let mut pkt = match self.last_packet.clone() {
+            Some(pkt) => pkt,
+            None if self.any_pending_ack() || !self.wallet_paused_outbox.is_empty() => Packet {
+                protocol: PROTOCOL,
+                program,
+                sequence: 0,
+                frame: self.emulated_frame,
+                sender_tag,
+                colour: 0,
+                pose: None,
+                anim_events: Vec::new(),
+                anim_acks: Vec::new(),
+                effects: Vec::new(),
+                effect_events: Vec::new(),
+                effect_acks: Vec::new(),
+                sound_events: Vec::new(),
+                sound_acks: Vec::new(),
+                world_events: Vec::new(),
+                world_acks: Vec::new(),
+                wallet_msgs: Vec::new(),
+                resources: None,
+                pushes: Vec::new(),
+                life: self.lives.life.wire(),
+                revive: self.lives.revive,
+                painting: None,
+                enemies: Vec::new(),
+                tools: Vec::new(),
+                projectiles: Vec::new(),
+                push_blocks: Vec::new(),
+                boss_arena: None,
+            },
+            None => return None,
+        };
+        self.sequence = self.sequence.wrapping_add(1);
+        self.ack_cursor = self.ack_cursor.wrapping_add(8);
+        pkt.protocol = PROTOCOL;
+        pkt.program = program;
+        pkt.sequence = self.sequence;
+        pkt.frame = self.emulated_frame;
+        pkt.sender_tag = sender_tag;
+        pkt.anim_events.clear();
+        pkt.anim_acks = anim_acks;
+        pkt.effects.clear();
+        pkt.effect_events.clear();
+        pkt.effect_acks = effect_acks;
+        pkt.sound_events.clear();
+        pkt.sound_acks = sound_acks;
+        self.fill_wallet_packet(&mut pkt);
+        pkt.world_events.clear();
+        pkt.world_acks = world_acks;
+        pkt.pushes.clear();
+        pkt.enemies.clear();
+        pkt.tools.clear();
+        pkt.projectiles.clear();
+        pkt.push_blocks.clear();
+        fit_coop_packet(&mut pkt).map(|_| pkt)
+    }
+
+    /// while the game waits on its menu, the others keep the player's Link
+    /// where it stands, and are still heard from.
+    #[allow(dead_code)]
+    pub fn keepalive(&mut self, room: Option<&Connection>, program: u64, now: Instant) {
+        let Some(room) = room.filter(|room| room.open()) else { return };
+        let incoming = room.take_coop();
+        self.keepalive_with_packets(Some(room), incoming, program, now);
+    }
+
+    pub fn keepalive_with_packets(&mut self, room: Option<&Connection>, incoming: Vec<(Mac, Vec<u8>)>, program: u64, now: Instant) {
+        let Some(room) = room.filter(|room| room.open()) else { return };
+        if let Some(prev) = self.snap_last_paused_at.replace(now) {
+            self.shift_snap_timers(now.saturating_duration_since(prev));
+        }
+        for (from, bytes) in incoming {
+            if let Some((packet, snap_frame)) = Packet::decode_with_snap(&bytes, program) {
+                self.heard_with_snap(from, packet, snap_frame, now);
+            }
+        }
+        self.evict_silent_peers(now);
+        self.prune_acked();
+        self.wallet_tick(now);
+        let interval = if self.wallet_paused_outbox.is_empty() { SEND_KEEPALIVE } else { SEND_MIN_GAP_30HZ };
+        if self.last_sent.is_none_or(|sent| now.duration_since(sent) >= interval) {
+            if let Some(mut packet) = self.build_keepalive_packet(program) {
+                self.last_sent = Some(now);
+                packet.resources = self.progress.resources.outbound(now);
+                if let Some(bytes) = fit_coop_packet(&mut packet) {
+                    if room.send_coop(bytes) {
+                        self.wallet_paused_outbox.drain(..packet.wallet_msgs.len());
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
     fn heard(&mut self, from: Mac, packet: Packet, now: Instant) {
+        self.heard_with_snap(from, packet, None, now);
+    }
+
+    fn heard_with_snap(&mut self, from: Mac, packet: Packet, snap_frame: Option<SnapFrame>, now: Instant) {
         let tag = self.ensure_sender_tag();
         let frame = self.emulated_frame;
+        self.living_peer_grace.remove(&from);
+        self.wallet_receive(from, &packet.wallet_msgs);
+        if let Some(msg) = &packet.resources {
+            self.progress.resource_message(from, packet.sender_tag, tag, msg);
+            self.settle_shop();
+        }
+        let old_tag = self.peers.get(&from).and_then(|peer| peer.sender_tag);
+        let pure_snap_ctrl = snap_frame.is_some()
+            && packet.pose.is_none()
+            && packet.anim_events.is_empty()
+            && packet.effect_events.is_empty()
+            && packet.sound_events.is_empty()
+            && packet.world_events.is_empty()
+            && packet.anim_acks.is_empty()
+            && packet.effect_acks.is_empty()
+            && packet.sound_acks.is_empty()
+            && packet.world_acks.is_empty()
+            && packet.pushes.is_empty()
+            && packet.painting.is_none()
+            && packet.effects.is_empty()
+            && packet.enemies.is_empty()
+            && packet.tools.is_empty()
+            && packet.projectiles.is_empty()
+            && packet.push_blocks.is_empty()
+            && packet.boss_arena.is_none();
+        let incoming_push = packet.pushes.iter().find(|(target, _)| *target == tag).map(|(_, step)| (frame, *step));
         let peer = self.peers.entry(from).or_insert_with(|| Peer::new(now));
-        peer.push = packet.pushes.iter().find(|(target, _)| *target == tag).map(|(_, step)| (frame, *step));
+        if pure_snap_ctrl && old_tag == Some(packet.sender_tag) {
+            peer.heard = now;
+            peer.colour = LinkColour::from_id(packet.colour).unwrap_or_default();
+        } else {
+            peer.push_packet(&packet, now);
+            peer.push = incoming_push;
+        }
         for &(ack_tag, ack_id) in &packet.anim_acks {
             if ack_tag == tag {
                 peer.acked_event_id = peer.acked_event_id.max(ack_id);
@@ -2751,8 +4167,30 @@ impl Coop {
                 peer.acked_world_id = peer.acked_world_id.max(ack_id);
             }
         }
-        peer.push_packet(&packet, now);
-        let room = packet.pose.map(|p| (p.course, p.stage)).or(peer.world_room);
+        if let Some(old) = old_tag.filter(|&old| old != packet.sender_tag) {
+            if !self.peers.values().any(|p| p.sender_tag == Some(old)) {
+                self.prog_told.remove(&old);
+                self.outgoing_snaps.remove(&old);
+                self.prog_legacy_wait.remove(&old);
+                self.snap_requests_pending.remove(&old);
+                self.prog_high_water.remove(&old);
+                self.last_applied_snap_epoch.remove(&old);
+                self.deferred_progress.retain(|step| step.sender != old);
+                self.deferred_progress_seen.retain(|&(sender, _)| sender != old);
+            }
+            if self.incoming_snaps.get(&from).is_some_and(|inc| inc.sender_tag == old && !inc.done) {
+                self.incoming_snaps.remove(&from);
+            }
+            self.assembled_snaps.retain(|(m, t, _, _)| !(*m == from && *t == old));
+        }
+        if let Some(frame) = snap_frame {
+            self.handle_snap_frame(from, packet.sender_tag, frame, now);
+        }
+        if pure_snap_ctrl {
+            return;
+        }
+        self.ingest_world_events(from, &packet.world_events);
+        let room = packet.pose.map(|p| (p.course, p.stage)).or_else(|| self.peers.get(&from).and_then(|p| p.world_room));
         if !packet.enemies.is_empty() {
             if let Some((course, stage)) = room {
                 self.enemies.receive_poses(packet.sender_tag, packet.frame, course, stage, &packet.enemies);
@@ -2780,6 +4218,7 @@ impl Coop {
     }
 
     fn clear_remote_state(&mut self, memory: &mut Memory) {
+        self.progress.stop_resources(memory);
         if read_u32(memory, COOP_BASE) == Some(COOP_MAGIC) {
             for slot in 0..SLOTS {
                 clear_slot(memory, slot);
@@ -2830,17 +4269,39 @@ impl Coop {
         self.recent_sounds.clear();
         self.last_sent = None;
         self.last_packet = None;
+        self.ack_cursor = 0;
         self.told_full = false;
         self.world.forget();
         self.next_world_event_id = 0;
         self.pending_world_events.clear();
-        self.wallet_aligned.clear();
+        self.wallet_ready = false;
+        self.wallet_sync_at = None;
+        self.wallet_binding = crate::albw_world::wallet::AuthorityBinding::None;
+        self.wallet_host = None;
+        self.wallet_client = None;
+        self.wallet_paused_inbox.clear();
+        self.wallet_paused_outbox.clear();
         self.progress.forget();
+        self.deferred_progress.clear();
+        self.deferred_progress_seen.clear();
         self.prog_told.clear();
+        self.next_snap_epoch = 0;
+        self.snap_capable.clear();
+        self.outgoing_snaps.clear();
+        self.incoming_snaps.clear();
+        self.pending_snap_frames.clear();
+        self.assembled_snaps.clear();
+        self.snap_requests_pending.clear();
+        self.prog_legacy_wait.clear();
+        self.prog_high_water.clear();
+        self.prog_high_water_tick = 0;
+        self.last_applied_snap_epoch.clear();
+        self.snap_last_paused_at = None;
         self.enemies.forget();
         self.items.forget();
         self.bump.forget();
         self.lives.forget();
+        self.living_peer_grace.clear();
         self.bomb_hit_seq = 0;
         self.bomb_hits_requested = 0;
         self.life_warp = None;
@@ -3023,7 +4484,6 @@ impl Peer {
             acked_world_id: 0,
             world_inbox: VecDeque::new(),
             world_room: None,
-            wallet: None,
             push: None,
             life: Life::Alive,
             revive: 0,
@@ -3052,6 +4512,12 @@ impl Peer {
             self.world_inbox.clear();
             self.world_room = None;
             if restarted {
+                self.acked_event_id = 0;
+                self.acked_effect_id = 0;
+                self.acked_sound_id = 0;
+                self.acked_world_id = 0;
+                self.paintings.clear();
+                self.push = None;
                 self.samples.clear();
                 self.items.clear();
                 self.boss_arena = None;
@@ -3065,7 +4531,6 @@ impl Peer {
             }
         }
         let initial_packet = self.samples.is_empty();
-        self.wallet = packet.wallet;
         self.life = Life::from_wire(packet.life).unwrap_or_default();
         self.revive = packet.revive;
         self.boss_arena = if self.life == Life::Alive && packet.pose.is_some() {
@@ -3139,16 +4604,6 @@ impl Peer {
                 while self.pending_sound_events.len() > 64 {
                     self.pending_sound_events.pop_front();
                 }
-            }
-        }
-        for ev in &packet.world_events {
-            if ev.id <= self.last_seen_world_id {
-                continue;
-            }
-            self.last_seen_world_id = ev.id;
-            self.world_inbox.push_back(ev.clone());
-            while self.world_inbox.len() > 512 {
-                self.world_inbox.pop_front();
             }
         }
     }
@@ -4427,7 +5882,7 @@ mod tests {
 
         let mut sent = pose(6.0, 0x8000_0000);
         sent.visual.as_mut().unwrap().look = Some(look);
-        let packet = Packet { protocol: PROTOCOL, program: albw_native::TITLE_ID, sequence: 1, frame: 1, sender_tag: 1, colour: 0, pose: Some(sent), anim_events: Vec::new(), anim_acks: Vec::new(), effects: Vec::new(), effect_events: Vec::new(), effect_acks: Vec::new(), sound_events: Vec::new(), sound_acks: Vec::new(), world_events: Vec::new(), world_acks: Vec::new(), wallet: None, pushes: Vec::new(), life: 0, revive: 0, painting: None, enemies: Vec::new(), tools: Vec::new(), projectiles: Vec::new(), push_blocks: Vec::new(), boss_arena: None };
+        let packet = Packet { protocol: PROTOCOL, program: albw_native::TITLE_ID, sequence: 1, frame: 1, sender_tag: 1, colour: 0, pose: Some(sent), anim_events: Vec::new(), anim_acks: Vec::new(), effects: Vec::new(), effect_events: Vec::new(), effect_acks: Vec::new(), sound_events: Vec::new(), sound_acks: Vec::new(), world_events: Vec::new(), world_acks: Vec::new(), wallet_msgs: Vec::new(), resources: None, pushes: Vec::new(), life: 0, revive: 0, painting: None, enemies: Vec::new(), tools: Vec::new(), projectiles: Vec::new(), push_blocks: Vec::new(), boss_arena: None };
         let heard = Packet::decode(&packet.encode(), albw_native::TITLE_ID).expect("goes through").pose.unwrap();
         write_look(&mut memory, theirs, heard.visual.unwrap().look, heard.yaw);
         assert_eq!(read_look(&mut memory, theirs), Some(look), "the companion's model is asked the same");
@@ -4467,7 +5922,8 @@ mod tests {
             sound_acks: Vec::new(),
             world_events: Vec::new(),
             world_acks: Vec::new(),
-            wallet: None,
+            wallet_msgs: Vec::new(),
+            resources: None,
             pushes: Vec::new(),
             life: 0,
             revive: 0,
@@ -4728,6 +6184,25 @@ mod tests {
     }
 
     #[test]
+    fn second_body_heap_does_not_alias_held_models_or_sound_scratch() {
+        let mut memory = Memory::new(false, 64 * 1024 * 1024);
+        let mailbox = memory.phys.allocate(MemoryRegion::Base, 0x2000).unwrap();
+        memory.map(0x007A_F000, mailbox.addr, 0x2000, Permission::RW, MemoryState::Private);
+        let base = 0x1400_0000;
+        assert!(write_u32(&mut memory, 0x007A_FF94, 0x1234));
+        assert!(ensure_held_heap(&mut memory, base));
+        let held = read_u32(&mut memory, COOP_HELD_HEAP_BLOCK).unwrap();
+        assert!(ensure_second_body_heap(&mut memory, base));
+        let body = read_u32(&mut memory, SECOND_BODY_BLOCK).unwrap();
+        assert!(body >= held + HELD_HEAP_SIZE || held >= body + SECOND_BODY_SIZE);
+        assert!(valid_coop_block(&mut memory, base, body, SECOND_BODY_SIZE, b"FRESCBDY"));
+        assert!(write_u32(&mut memory, SECOND_BODY_HEAP, body + 0x100));
+        assert!(ensure_second_body_heap(&mut memory, base));
+        assert_eq!(read_u32(&mut memory, SECOND_BODY_HEAP), Some(body + 0x100));
+        assert_eq!(read_u32(&mut memory, 0x007A_FF94), Some(0x1234));
+    }
+
+    #[test]
     fn held_heap_block_is_allocated_reused_and_recovered() {
         let mut memory = Memory::new(false, 64 * 1024 * 1024);
         let mailbox = memory.phys.allocate(MemoryRegion::Base, 0x2000).unwrap();
@@ -4888,9 +6363,9 @@ mod tests {
         let ev102 = AnimEvent { id: 3, frame: 102, layer: 0, index: 25, fade: 0, start_frame: 0.0, weight: 0.0 };
         let ev105 = AnimEvent { id: 4, frame: 105, layer: 0, index: 1, fade: 6, start_frame: 0.0, weight: 0.833 };
 
-        let pkt100 = Packet { protocol: PROTOCOL, program: albw_native::TITLE_ID, sequence: 1, frame: 100, sender_tag: 77, colour: LinkColour::Blue.id(), pose: Some(pose(0.0, 0)), anim_events: vec![AnimEvent { id: 1, frame: 100, layer: 0, index: 12, fade: 0, start_frame: 3.0, weight: 0.0 }], anim_acks: Vec::new(), effects: Vec::new(), effect_events: Vec::new(), effect_acks: Vec::new(), sound_events: Vec::new(), sound_acks: Vec::new(), world_events: Vec::new(), world_acks: Vec::new(), wallet: None, pushes: Vec::new(), life: 0, revive: 0, painting: None, enemies: Vec::new(), tools: Vec::new(), projectiles: Vec::new(), push_blocks: Vec::new(), boss_arena: None };
+        let pkt100 = Packet { protocol: PROTOCOL, program: albw_native::TITLE_ID, sequence: 1, frame: 100, sender_tag: 77, colour: LinkColour::Blue.id(), pose: Some(pose(0.0, 0)), anim_events: vec![AnimEvent { id: 1, frame: 100, layer: 0, index: 12, fade: 0, start_frame: 3.0, weight: 0.0 }], anim_acks: Vec::new(), effects: Vec::new(), effect_events: Vec::new(), effect_acks: Vec::new(), sound_events: Vec::new(), sound_acks: Vec::new(), world_events: Vec::new(), world_acks: Vec::new(), wallet_msgs: Vec::new(), resources: None, pushes: Vec::new(), life: 0, revive: 0, painting: None, enemies: Vec::new(), tools: Vec::new(), projectiles: Vec::new(), push_blocks: Vec::new(), boss_arena: None };
         peer.push_packet(&pkt100, start);
-        let pkt106 = Packet { protocol: PROTOCOL, program: albw_native::TITLE_ID, sequence: 2, frame: 106, sender_tag: 77, colour: LinkColour::Blue.id(), pose: Some(p102), anim_events: vec![ev101, ev102, ev105], anim_acks: Vec::new(), effects: Vec::new(), effect_events: Vec::new(), effect_acks: Vec::new(), sound_events: Vec::new(), sound_acks: Vec::new(), world_events: Vec::new(), world_acks: Vec::new(), wallet: None, pushes: Vec::new(), life: 0, revive: 0, painting: None, enemies: Vec::new(), tools: Vec::new(), projectiles: Vec::new(), push_blocks: Vec::new(), boss_arena: None };
+        let pkt106 = Packet { protocol: PROTOCOL, program: albw_native::TITLE_ID, sequence: 2, frame: 106, sender_tag: 77, colour: LinkColour::Blue.id(), pose: Some(p102), anim_events: vec![ev101, ev102, ev105], anim_acks: Vec::new(), effects: Vec::new(), effect_events: Vec::new(), effect_acks: Vec::new(), sound_events: Vec::new(), sound_acks: Vec::new(), world_events: Vec::new(), world_acks: Vec::new(), wallet_msgs: Vec::new(), resources: None, pushes: Vec::new(), life: 0, revive: 0, painting: None, enemies: Vec::new(), tools: Vec::new(), projectiles: Vec::new(), push_blocks: Vec::new(), boss_arena: None };
         peer.push_packet(&pkt106, start + Duration::from_millis(90));
         assert!(Packet::decode(&pkt106.encode(), albw_native::TITLE_ID).is_some());
         assert!(pkt106.encode().len() < 400);
@@ -4923,7 +6398,7 @@ mod tests {
         sender.peers.insert(peer_mac, Peer::new(start));
         sender.pending_anim_events.push_back(ev101);
         sender.pending_anim_events.push_back(ev102);
-        let ack = Packet { protocol: PROTOCOL, program: albw_native::TITLE_ID, sequence: 1, frame: 50, sender_tag: 88, colour: 0, pose: None, anim_events: Vec::new(), anim_acks: vec![(77, 2)], effects: Vec::new(), effect_events: Vec::new(), effect_acks: Vec::new(), sound_events: Vec::new(), sound_acks: Vec::new(), world_events: Vec::new(), world_acks: Vec::new(), wallet: None, pushes: Vec::new(), life: 0, revive: 0, painting: None, enemies: Vec::new(), tools: Vec::new(), projectiles: Vec::new(), push_blocks: Vec::new(), boss_arena: None };
+        let ack = Packet { protocol: PROTOCOL, program: albw_native::TITLE_ID, sequence: 1, frame: 50, sender_tag: 88, colour: 0, pose: None, anim_events: Vec::new(), anim_acks: vec![(77, 2)], effects: Vec::new(), effect_events: Vec::new(), effect_acks: Vec::new(), sound_events: Vec::new(), sound_acks: Vec::new(), world_events: Vec::new(), world_acks: Vec::new(), wallet_msgs: Vec::new(), resources: None, pushes: Vec::new(), life: 0, revive: 0, painting: None, enemies: Vec::new(), tools: Vec::new(), projectiles: Vec::new(), push_blocks: Vec::new(), boss_arena: None };
         sender.heard(peer_mac, ack, start);
         sender.prune_acked();
         assert_eq!(sender.pending_anim_events.len(), 1);
@@ -5008,7 +6483,8 @@ mod tests {
             sound_acks: Vec::new(),
             world_events: Vec::new(),
             world_acks: Vec::new(),
-            wallet: None,
+            wallet_msgs: Vec::new(),
+            resources: None,
             pushes: Vec::new(),
             life: 0,
             revive: 0,
@@ -5076,7 +6552,8 @@ mod tests {
             sound_acks: vec![(0x1234, 2)],
             world_events: Vec::new(),
             world_acks: Vec::new(),
-            wallet: None,
+            wallet_msgs: Vec::new(),
+            resources: None,
             pushes: Vec::new(),
             life: 0,
             revive: 0,
@@ -5204,7 +6681,8 @@ mod tests {
             sound_acks: Vec::new(),
             world_events: Vec::new(),
             world_acks: Vec::new(),
-            wallet: None,
+            wallet_msgs: Vec::new(),
+            resources: None,
             pushes: Vec::new(),
             life: 0,
             revive: 0,
@@ -5232,7 +6710,8 @@ mod tests {
             sound_acks: Vec::new(),
             world_events: Vec::new(),
             world_acks: Vec::new(),
-            wallet: None,
+            wallet_msgs: Vec::new(),
+            resources: None,
             pushes: Vec::new(),
             life: 0,
             revive: 0,
@@ -5258,7 +6737,7 @@ mod tests {
 
         sender.sender_tag = 42;
         sender.peers.insert(peer_mac, peer);
-        let ack_pkt = Packet { protocol: PROTOCOL, program: albw_native::TITLE_ID, sequence: 1, frame: 10, sender_tag: 99, colour: 0, pose: None, anim_events: Vec::new(), anim_acks: Vec::new(), effects: Vec::new(), effect_events: Vec::new(), effect_acks: vec![(42, ev_burst.id)], sound_events: Vec::new(), sound_acks: Vec::new(), world_events: Vec::new(), world_acks: Vec::new(), wallet: None, pushes: Vec::new(), life: 0, revive: 0, painting: None, enemies: Vec::new(), tools: Vec::new(), projectiles: Vec::new(), push_blocks: Vec::new(), boss_arena: None };
+        let ack_pkt = Packet { protocol: PROTOCOL, program: albw_native::TITLE_ID, sequence: 1, frame: 10, sender_tag: 99, colour: 0, pose: None, anim_events: Vec::new(), anim_acks: Vec::new(), effects: Vec::new(), effect_events: Vec::new(), effect_acks: vec![(42, ev_burst.id)], sound_events: Vec::new(), sound_acks: Vec::new(), world_events: Vec::new(), world_acks: Vec::new(), wallet_msgs: Vec::new(), resources: None, pushes: Vec::new(), life: 0, revive: 0, painting: None, enemies: Vec::new(), tools: Vec::new(), projectiles: Vec::new(), push_blocks: Vec::new(), boss_arena: None };
         sender.heard(peer_mac, ack_pkt, now);
         sender.prune_acked();
         assert!(sender.pending_effect_events.is_empty());
@@ -5425,7 +6904,8 @@ mod tests {
             sound_acks: Vec::new(),
             world_events: Vec::new(),
             world_acks: Vec::new(),
-            wallet: None,
+            wallet_msgs: Vec::new(),
+            resources: None,
             pushes: Vec::new(),
             life: 0,
             revive: 0,
@@ -5493,7 +6973,8 @@ mod tests {
             sound_acks: Vec::new(),
             world_events: Vec::new(),
             world_acks: Vec::new(),
-            wallet: None,
+            wallet_msgs: Vec::new(),
+            resources: None,
             pushes: Vec::new(),
             life: 0,
             revive: 0,
@@ -5620,7 +7101,8 @@ mod tests {
             sound_acks: Vec::new(),
             world_events: Vec::new(),
             world_acks: Vec::new(),
-            wallet: None,
+            wallet_msgs: Vec::new(),
+            resources: None,
             pushes: Vec::new(),
             life: 0,
             revive: 0,
@@ -5685,7 +7167,8 @@ mod tests {
             sound_acks: Vec::new(),
             world_events: Vec::new(),
             world_acks: Vec::new(),
-            wallet: None,
+            wallet_msgs: Vec::new(),
+            resources: None,
             pushes: Vec::new(),
             life,
             revive: 0,
@@ -5706,5 +7189,1469 @@ mod tests {
         assert_eq!(comps.len(), 1);
         assert_eq!(comps[0].mac, p_alive);
         assert_eq!(comps[0].colour, LinkColour::Blue);
+    }
+
+    fn test_prog_event(sender: u32, id: u32, course: u8, index: u16) -> crate::albw_prog::ProgEvent {
+        crate::albw_prog::ProgEvent {
+            sender,
+            id,
+            change: crate::albw_prog::ProgChange::Flag { course, stage: 1, kind: 3, index, value: true },
+        }
+    }
+
+    fn test_break_event(id: u32, index: u16) -> WorldEvent {
+        let prop = crate::albw_world::PropId {
+            family: crate::albw_world::Family::Grass,
+            kind: 316,
+            placement: 1,
+            batch: [0, 0, 0],
+            index,
+            at: [index as i32, 0, 0],
+        };
+        WorldEvent { id, course: 0, stage: 1, change: crate::albw_world::WorldChange::Break { prop, how: 1, silent: false } }
+    }
+
+    #[test]
+    fn progress_events_are_deferred_before_attach_and_drained_without_truncation() {
+        let (mut memory, heap, _block, _game, _player) = setup_efx_test_world();
+        let now = Instant::now();
+        let peer_mac: Mac = [0x10, 0x20, 0x30, 0x00, 0x00, 0x02];
+        let mut coop = Coop::default();
+        assert!(!coop.progress.attached());
+
+        let total = 1200u32;
+        for chunk_start in (0..total).step_by(MAX_WORLD_EVENTS) {
+            let chunk_end = (chunk_start + MAX_WORLD_EVENTS as u32).min(total);
+            let mut pkt = pose_packet();
+            pkt.sender_tag = 0xBEEF;
+            pkt.world_events = ((chunk_start + 1)..=chunk_end)
+                .map(|id| {
+                    let i = id - 1;
+                    let step = test_prog_event(0xBEEF, id, (i / 255) as u8, (i % 255) as u16);
+                    WorldEvent { id, course: 0, stage: 1, change: crate::albw_world::WorldChange::Progress(step) }
+                })
+                .collect();
+            coop.heard(peer_mac, pkt, now);
+        }
+        assert_eq!(coop.deferred_progress.len(), total as usize);
+        assert_eq!(coop.peers.get(&peer_mac).unwrap().last_seen_world_id, total);
+
+        let (prog_block, prog_reset) = ensure_prog_block(&mut memory, heap).unwrap();
+        coop.progress.attach(&mut memory, prog_block, prog_reset);
+        coop.flush_deferred_progress();
+        assert_eq!(coop.progress.probe().queue_len, PROGRESS_QUEUE_FEED_LIMIT);
+        assert_eq!(coop.deferred_progress.len(), total as usize - PROGRESS_QUEUE_FEED_LIMIT);
+
+        let mut total_written = 0u32;
+        for _ in 0..32 {
+            coop.flush_deferred_progress();
+            let _ = coop.progress.frame(&mut memory, 0xCAFE, true);
+            let written = read_u32(&mut memory, prog_block + crate::albw_prog::PRG_CMD_WRITTEN as u32).unwrap();
+            assert!(write_u32(&mut memory, prog_block + crate::albw_prog::PRG_CMD_DONE as u32, written));
+            total_written = written;
+            if coop.deferred_progress.is_empty() && coop.progress.probe().queue_len == 0 {
+                break;
+            }
+        }
+        assert_eq!(total_written, total);
+        assert!(coop.deferred_progress.is_empty());
+        assert!(coop.deferred_progress_seen.is_empty());
+    }
+
+    #[test]
+    fn mixed_and_sender_bursts_never_evict_or_prematurely_ack_progress() {
+        let now = Instant::now();
+        let peer_mac: Mac = [0x02, 0x5A, 0x4B, 0, 0, 2];
+        let mut coop = Coop::default();
+
+        for id in 1..=600u32 {
+            let mut pkt = pose_packet();
+            pkt.sender_tag = 42;
+            pkt.world_events = vec![test_break_event(id, (id % 64) as u16)];
+            coop.heard(peer_mac, pkt, now);
+        }
+        let prog_step = test_prog_event(42, 1, 0, 7);
+        let mut prog_pkt = pose_packet();
+        prog_pkt.sender_tag = 42;
+        prog_pkt.world_events = vec![WorldEvent { id: 601, course: 0, stage: 1, change: crate::albw_world::WorldChange::Progress(prog_step) }];
+        coop.heard(peer_mac, prog_pkt, now);
+        assert_eq!(coop.peers.get(&peer_mac).unwrap().world_inbox.len(), WORLD_INBOX_CAP);
+        assert_eq!(coop.deferred_progress.len(), 1);
+        assert_eq!(coop.deferred_progress[0], prog_step);
+        assert_eq!(coop.peers.get(&peer_mac).unwrap().last_seen_world_id, 601);
+
+        let mut priority_pkt = pose_packet();
+        priority_pkt.sender_tag = 42;
+        let base_id = 602u32;
+        for batch in 0..((WORLD_INBOX_PRIORITY_CAP / MAX_WORLD_EVENTS) + 2) {
+            priority_pkt.world_events = (0..MAX_WORLD_EVENTS as u32)
+                .map(|j| WorldEvent { id: base_id + batch as u32 * MAX_WORLD_EVENTS as u32 + j, course: 0, stage: 1, change: crate::albw_world::WorldChange::Wallet { delta: 1 } })
+                .collect();
+            coop.heard(peer_mac, priority_pkt.clone(), now);
+        }
+        let peer = coop.peers.get(&peer_mac).unwrap();
+        assert_eq!(peer.world_inbox.len(), WORLD_INBOX_PRIORITY_CAP);
+        let expected_last = base_id + WORLD_INBOX_PRIORITY_CAP as u32 - 1;
+        assert_eq!(peer.last_seen_world_id, expected_last, "must stop advancing ack watermark when priority inbox is full");
+
+        let mut sender = Coop::default();
+        sender.queue_world(0, 1, crate::albw_world::WorldChange::Progress(prog_step));
+        for i in 0..2500u16 {
+            sender.queue_world(0, 1, crate::albw_world::WorldChange::Break {
+                prop: crate::albw_world::PropId { family: crate::albw_world::Family::Grass, kind: 316, placement: 1, batch: [0, 0, 0], index: i, at: [i as i32, 0, 0] },
+                how: 1,
+                silent: false,
+            });
+        }
+        assert_eq!(sender.pending_world_events.len(), PENDING_WORLD_CAP);
+        assert!(matches!(sender.pending_world_events.front().unwrap().change, crate::albw_world::WorldChange::Progress(ev) if ev == prog_step));
+    }
+
+    #[test]
+    fn keepalive_refreshes_acks_without_reemitting_stale_events_and_passes_dedup() {
+        let server = zakuro_core::room::Server::start(0, "keepalive", "", 4).unwrap();
+        let addr = format!("127.0.0.1:{}", server.port());
+        let conn_a = Connection::join(&addr, "a", "").unwrap();
+        let conn_b = Connection::join(&addr, "b", "").unwrap();
+        let now = Instant::now();
+
+        let mut coop_a = Coop::default();
+        coop_a.sender_tag = 111;
+        coop_a.emulated_frame = 50;
+        let mut stale = pose_packet();
+        stale.sender_tag = 111;
+        stale.frame = 50;
+        stale.anim_events.push(AnimEvent { id: 1, frame: 50, layer: 0, index: 12, fade: 0, start_frame: 0.0, weight: 0.0 });
+        stale.effect_events.push(EffectEvent { id: 1, frame: 50, sid: 1, bank: "PlayerObject".to_owned(), name: "Sword".to_owned(), selectors: [u32::MAX; 3], matrix: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0], once: true });
+        stale.sound_events.push(SoundEvent { id: 1, frame: 50, pos: [0.0; 3], name: "SE_HAMMER_HIT".to_owned() });
+        stale.world_events.push(test_break_event(9, 1));
+        stale.pushes.push((222, [0.01, 0.0]));
+        coop_a.last_packet = Some(stale.clone());
+        let mut peer_b = Peer::new(now);
+        peer_b.sender_tag = Some(222);
+        peer_b.last_seen_world_id = 5;
+        coop_a.peers.insert(conn_b.mac(), peer_b);
+        coop_a.keepalive(Some(&conn_a), albw_native::TITLE_ID, now);
+
+        let wait_one = |conn: &Connection| {
+            for _ in 0..200 {
+                let msgs = conn.take_coop();
+                if !msgs.is_empty() {
+                    return msgs;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Vec::new()
+        };
+        let got = wait_one(&conn_b);
+        assert_eq!(got.len(), 1);
+        let decoded = Packet::decode(&got[0].1, albw_native::TITLE_ID).unwrap();
+        assert_eq!(decoded.frame, 50);
+        assert!(decoded.pose.is_some());
+        assert!(decoded.anim_events.is_empty());
+        assert!(decoded.effects.is_empty());
+        assert!(decoded.effect_events.is_empty());
+        assert!(decoded.sound_events.is_empty());
+        assert!(decoded.world_events.is_empty());
+        assert!(decoded.pushes.is_empty());
+        assert!(decoded.enemies.is_empty());
+        assert!(decoded.tools.is_empty());
+        assert!(decoded.projectiles.is_empty());
+        assert!(decoded.push_blocks.is_empty());
+        assert_eq!(decoded.world_acks, vec![(222, 5)]);
+
+        let mut coop_b = Coop::default();
+        coop_b.sender_tag = 222;
+        coop_b.pending_world_events.push_back(test_break_event(5, 1));
+        coop_b.pending_world_events.push_back(test_break_event(6, 2));
+        let earlier = pose_packet();
+        let mut base_a = earlier;
+        base_a.sender_tag = 111;
+        base_a.frame = 50;
+        coop_b.heard(conn_a.mac(), base_a, now);
+        let later = now + Duration::from_millis(100);
+        coop_b.heard(conn_a.mac(), decoded, later);
+        coop_b.prune_acked();
+        assert_eq!(coop_b.peers.get(&conn_a.mac()).unwrap().heard, later);
+        assert_eq!(coop_b.pending_world_events.len(), 1);
+        assert_eq!(coop_b.pending_world_events[0].id, 6);
+
+        let mut ack_only = Coop::default();
+        ack_only.sender_tag = 333;
+        let mut p = Peer::new(now);
+        p.sender_tag = Some(222);
+        p.last_seen_world_id = 9;
+        ack_only.peers.insert(conn_b.mac(), p);
+        let minimal = ack_only.build_keepalive_packet(albw_native::TITLE_ID).unwrap();
+        assert!(minimal.pose.is_none());
+        assert_eq!(minimal.world_acks, vec![(222, 9)]);
+    }
+
+    #[test]
+    fn ack_round_robin_covers_sixteen_peers_without_starvation() {
+        let now = Instant::now();
+        let mut coop = Coop::default();
+        for i in 1..=16u8 {
+            let mac: Mac = [0x02, 0x5A, 0x4B, 0, 0, i];
+            let mut peer = Peer::new(now);
+            peer.sender_tag = Some(1000 + i as u32);
+            peer.last_seen_world_id = i as u32;
+            coop.peers.insert(mac, peer);
+        }
+        let first = Coop::collect_acks(&coop.peers, 0, |p| p.last_seen_world_id);
+        let second = Coop::collect_acks(&coop.peers, 8, |p| p.last_seen_world_id);
+        assert_eq!(first.len(), 8);
+        assert_eq!(second.len(), 8);
+        let mut covered: HashSet<u32> = first.into_iter().chain(second).map(|(tag, _)| tag).collect();
+        for i in 1..=16u32 {
+            assert!(covered.remove(&(1000 + i)));
+        }
+        assert!(covered.is_empty());
+    }
+
+    #[test]
+    fn silent_eviction_clears_prog_told_but_keeps_wallet_authority() {
+        let t0 = Instant::now();
+        let mac: Mac = [0x02, 0x5A, 0x4B, 0, 0, 2];
+        let mut coop = Coop::default();
+        let mut peer = Peer::new(t0);
+        peer.sender_tag = Some(555);
+        coop.peers.insert(mac, peer);
+        coop.prog_told.insert(555);
+        coop.set_wallet_authority(AuthorityBinding::Host { self_mac: [1; 6] });
+
+        coop.evict_silent_peers(t0 + SILENT);
+        assert!(coop.peers.is_empty());
+        assert!(!coop.prog_told.contains(&555), "returning peer must receive progress catch-up");
+        assert!(coop.wallet_host.is_some(), "transient stall must not clobber mid-session wallet deltas");
+    }
+
+    #[test]
+    fn sender_tag_change_resets_peer_state_and_keeps_new_push() {
+        let t0 = Instant::now();
+        let mac: Mac = [0x02, 0x5A, 0x4B, 0, 0, 2];
+        let mut coop = Coop::default();
+        coop.sender_tag = 999;
+        coop.prog_told.insert(101);
+        coop.set_wallet_authority(AuthorityBinding::Client { self_mac: [3; 6], host_mac: mac });
+        assert!(coop.defer_progress(test_prog_event(101, 1, 0, 3)));
+        assert!(coop.defer_progress(test_prog_event(202, 1, 0, 4)));
+
+        let mut old_pkt = pose_packet();
+        old_pkt.sender_tag = 101;
+        old_pkt.frame = 10;
+        old_pkt.world_acks.push((999, 7));
+        old_pkt.world_events.push(test_break_event(4, 1));
+        coop.heard(mac, old_pkt, t0);
+        assert_eq!(coop.peers.get(&mac).unwrap().acked_world_id, 7);
+        assert_eq!(coop.peers.get(&mac).unwrap().world_inbox.len(), 1);
+
+        let mut new_pkt = pose_packet();
+        new_pkt.sender_tag = 303;
+        new_pkt.frame = 2;
+        new_pkt.pushes.push((999, [0.01, 0.0]));
+        coop.heard(mac, new_pkt, t0 + Duration::from_millis(16));
+
+        let peer = coop.peers.get(&mac).unwrap();
+        assert_eq!(peer.sender_tag, Some(303));
+        assert_eq!(peer.acked_world_id, 0);
+        assert_eq!(peer.last_seen_world_id, 0);
+        assert!(peer.world_inbox.is_empty());
+        assert!(peer.paintings.is_empty());
+        assert_eq!(peer.push.map(|(_, step)| step), Some([0.01, 0.0]));
+        assert!(!coop.prog_told.contains(&101));
+        assert_eq!(coop.wallet_binding.host_mac(), Some(mac));
+        assert_eq!(coop.deferred_progress.len(), 1);
+        assert_eq!(coop.deferred_progress[0].sender, 202);
+    }
+
+    #[test]
+    fn reset_and_stop_clear_coop_queues_and_rotate_sender_tag() {
+        let mut memory = Memory::new(false, 64 * 1024 * 1024);
+        let block = memory.phys.allocate(MemoryRegion::Base, 0x2000).unwrap();
+        memory.map(0x007A_F000, block.addr, 0x2000, Permission::RW, MemoryState::Private);
+        assert!(write_u32(&mut memory, COOP_BASE, COOP_MAGIC));
+
+        let mut coop = Coop::default();
+        let old_tag = coop.ensure_sender_tag();
+        coop.last_packet = Some(pose_packet());
+        coop.ack_cursor = 8;
+        coop.pending_world_events.push_back(test_break_event(1, 0));
+        coop.prog_told.insert(77);
+        coop.set_wallet_authority(AuthorityBinding::Host { self_mac: [1; 6] });
+        assert!(coop.defer_progress(test_prog_event(77, 1, 0, 1)));
+
+        coop.stop(&mut memory);
+        assert!(coop.last_packet.is_none());
+        assert_eq!(coop.ack_cursor, 0);
+        assert!(coop.pending_world_events.is_empty());
+        assert!(coop.prog_told.is_empty());
+        assert_eq!(coop.wallet_binding, AuthorityBinding::None);
+        assert!(coop.deferred_progress.is_empty());
+        assert!(coop.deferred_progress_seen.is_empty());
+        assert_ne!(coop.ensure_sender_tag(), old_tag);
+        assert_eq!(read_u32(&mut memory, COOP_LOCAL_COLOUR), Some(u32::MAX));
+    }
+
+    #[test]
+    fn ravio_suppress_reclaim_mailbox_tracks_solo_coop_revive_and_team_wipe() {
+        let (mut memory, heap, _block, _game, player) = setup_efx_test_world();
+        assert!(write_f32(&mut memory, player + crate::albw_native::OFF_ACTOR_POS_X, 20.0));
+        assert!(write_f32(&mut memory, player + crate::albw_native::OFF_ACTOR_POS_Z, 50.0));
+        assert!(write_u32(&mut memory, crate::albw_native::SCRATCH_HOOK_VERSION, HOOK_LIFE));
+        let (world_block, world_reset) = ensure_world_block(&mut memory, heap).unwrap();
+        let (prog_block, prog_reset) = ensure_prog_block(&mut memory, heap).unwrap();
+        let now = Instant::now();
+        let mac_b: Mac = [0x02, 0x5A, 0x4B, 0, 0, 2];
+        let mac_c: Mac = [0x02, 0x5A, 0x4B, 0, 0, 3];
+        let snap = AlbwSnapshot::read(&mut memory);
+        let mut coop = Coop::default();
+        coop.world.attach(&mut memory, world_block, world_reset);
+        coop.progress.attach(&mut memory, prog_block, prog_reset);
+
+        let prg_suppress_reclaim = 0x00B8u32;
+        let check = |coop: &mut Coop, mem: &mut Memory, at: Instant, expected: bool| {
+            coop.life_frame(mem, &snap, at);
+            assert_eq!(coop.progress.suppress_reclaim(), expected);
+            assert_eq!(read_u32(mem, prog_block + prg_suppress_reclaim), Some(u32::from(expected)));
+        };
+
+        check(&mut coop, &mut memory, now, false);
+
+        coop.lives.life = Life::Fallen;
+        check(&mut coop, &mut memory, now, false);
+
+        let mut peer_b = Peer::new(now);
+        peer_b.sender_tag = Some(200);
+        peer_b.life = Life::Alive;
+        peer_b.push(1, Some(pose(20.0, 0)), now);
+        coop.peers.insert(mac_b, peer_b);
+        check(&mut coop, &mut memory, now, true);
+
+        coop.lives.life = Life::Spectating;
+        coop.peers.get_mut(&mac_b).unwrap().revive = 1;
+        check(&mut coop, &mut memory, now, true);
+        assert_eq!(coop.lives.life, Life::Alive);
+
+        coop.lives.life = Life::Spectating;
+        coop.peers.get_mut(&mac_b).unwrap().life = Life::Fallen;
+        check(&mut coop, &mut memory, now, false);
+        assert_eq!(coop.lives.life, Life::Spectating);
+
+        let mut peer_c = Peer::new(now);
+        peer_c.sender_tag = Some(300);
+        peer_c.life = Life::Alive;
+        coop.peers.insert(mac_c, peer_c);
+        check(&mut coop, &mut memory, now, true);
+
+        coop.peers.get_mut(&mac_c).unwrap().life = Life::Fallen;
+        check(&mut coop, &mut memory, now, false);
+
+        coop.peers.get_mut(&mac_b).unwrap().life = Life::Alive;
+        coop.peers.get_mut(&mac_b).unwrap().samples.clear();
+        check(&mut coop, &mut memory, now, true);
+
+        let dropped_at = now + SILENT;
+        coop.evict_silent_peers(dropped_at);
+        check(&mut coop, &mut memory, dropped_at, true);
+        assert_eq!(coop.lives.life, Life::Alive);
+
+        check(&mut coop, &mut memory, dropped_at + LIVING_PEER_DROP_GRACE, false);
+        assert_eq!(coop.lives.life, Life::Alive);
+    }
+
+    #[test]
+    fn oversized_packet_sheds_cosmetics_before_world_events_and_fits_room_envelope() {
+        #[derive(Serialize)]
+        #[allow(dead_code)]
+        enum FromRoomMirror {
+            Welcome { mac: Mac, name: String },
+            Refused(String),
+            Members(Vec<u8>),
+            Packet { from: Mac, body: Vec<u8> },
+            Coop { from: Mac, body: Vec<u8> },
+        }
+
+        let prog_step = test_prog_event(42, 7, 0, 9);
+        let base_enemy = crate::albw_enemy::EnemyPose {
+            key: crate::albw_enemy::EnemyKey::Static { kind: 10, placement: 1, spawn: [0, 0, 0] },
+            owner_epoch: 1,
+            pos: [1.0, 2.0, 3.0],
+            yaw: 0,
+            anim: 0xFFFF,
+            flags: 0,
+        };
+        let huge_painting = crate::albw_wall::WallState {
+            variant: 0,
+            scale: [1.0, 1.0, 1.0],
+            matrix: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            meshes: vec![true; 64],
+            phases: [None, None, None],
+            surface: Some(crate::albw_wall::Surface {
+                triangles: 90,
+                positions: vec![1.25f32; 9_000],
+                vectors: vec![0.5f32; 9_000],
+                uv: vec![0.25f32; 6_000],
+                matrix: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+                projection: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+                uv_transform: None,
+            }),
+        };
+        let base_pkt = Packet {
+            protocol: PROTOCOL,
+            program: albw_native::TITLE_ID,
+            sequence: 10,
+            frame: 100,
+            sender_tag: 42,
+            colour: 0,
+            pose: Some(pose(5.0, 0)),
+            anim_events: vec![AnimEvent { id: 1, frame: 100, layer: 0, index: 1, fade: 0, start_frame: 0.0, weight: 1.0 }],
+            anim_acks: vec![(99, 5)],
+            effects: vec![EffectState {
+                sid: 1,
+                bank: "ObjBombS".to_owned(),
+                name: "Bomb".to_owned(),
+                selectors: [0, u32::MAX, 0],
+                matrix: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            }],
+            effect_events: vec![EffectEvent {
+                id: 1,
+                frame: 100,
+                sid: 1,
+                bank: "ObjBombS".to_owned(),
+                name: "Bomb".to_owned(),
+                selectors: [0, u32::MAX, 0],
+                matrix: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+                once: true,
+            }],
+            effect_acks: vec![(99, 6)],
+            sound_events: vec![SoundEvent { id: 1, frame: 100, pos: [0.0; 3], name: "SE_PL_SWD".to_owned() }],
+            sound_acks: vec![(99, 7)],
+            world_events: vec![
+                test_break_event(1, 0),
+                WorldEvent { id: 2, course: 0, stage: 1, change: crate::albw_world::WorldChange::Progress(prog_step) },
+            ],
+            world_acks: vec![(99, 8)],
+            wallet_msgs: vec![WalletMsg::Resync { epoch: 1, seq: 1, balance: 123, reason: ResyncReason::Initial }],
+            resources: None,
+            pushes: vec![(99, [crate::albw_bump::PUSH_MOST, 0.0])],
+            life: Life::Alive.wire(),
+            revive: 0,
+            painting: Some(huge_painting),
+            enemies: vec![base_enemy.clone()],
+            tools: vec![crate::albw_item::HeldTool {
+                slot: 1,
+                mesh_mask: 1,
+                matrix: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+                scale: [1.0; 3],
+            }],
+            projectiles: vec![crate::albw_item::ProjectilePose {
+                serial: 1,
+                kind: crate::albw_item::KIND_BOMB_S,
+                variant: 0,
+                mesh_mask: 1,
+                lean: 0.0,
+                matrix: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+                scale: [1.0; 3],
+                blink: None,
+                flame: None,
+                chain: Vec::new(),
+            }],
+            push_blocks: vec![crate::albw_world::PushBlockPose {
+                actor: crate::albw_world::ActorId { kind: 11, placement: 1, at: [0, 0, 0] },
+                pos: [1.0, 0.0, 2.0],
+                yaw: 0,
+                moving: false,
+            }],
+            boss_arena: None,
+        };
+
+        assert!(base_pkt.encode().len() > zakuro_core::room::LARGEST);
+        let mut cosmetic_shed = base_pkt.clone();
+        let bytes = fit_coop_packet(&mut cosmetic_shed).expect("fits after dropping painting");
+        assert!(bytes.len() <= MAX_COOP_BODY);
+        let wrapped = postcard::to_allocvec(&FromRoomMirror::Coop { from: [0x02, 0x5A, 0x4B, 0, 0, 1], body: bytes.clone() }).unwrap();
+        assert!(wrapped.len() <= zakuro_core::room::LARGEST);
+        let decoded = Packet::decode(&bytes, albw_native::TITLE_ID).expect("decodes");
+        assert!(decoded.painting.is_none());
+        assert_eq!(decoded.world_events.len(), 2);
+        assert!(matches!(decoded.world_events[1].change, crate::albw_world::WorldChange::Progress(ev) if ev == prog_step));
+        assert_eq!(decoded.enemies.len(), 1);
+
+        let mut coop = Coop::default();
+        coop.last_packet = Some(base_pkt.clone());
+        let mut peer = Peer::new(Instant::now());
+        peer.sender_tag = Some(99);
+        peer.last_seen_world_id = 42;
+        coop.peers.insert([0x02, 0x5A, 0x4B, 0, 0, 9], peer);
+        let keepalive_pkt = coop.build_keepalive_packet(albw_native::TITLE_ID).expect("keepalive fits");
+        assert!(keepalive_pkt.painting.is_none());
+        assert!(keepalive_pkt.encode().len() <= MAX_COOP_BODY);
+        assert_eq!(keepalive_pkt.world_acks, vec![(99, 42)]);
+
+        let make_big_world = |id: u32, hit_count: usize| WorldEvent {
+            id,
+            course: 0,
+            stage: 1,
+            change: crate::albw_world::WorldChange::Enemy(crate::albw_enemy::EnemyEvent::Snapshot {
+                key: crate::albw_enemy::EnemyKey::Static { kind: 10, placement: id as i16, spawn: [0, 0, 0] },
+                base_hp: 100,
+                hits: (0..hit_count as u32).map(|i| (1, i + 1, 1)).collect(),
+                floor_damage: 0,
+                dead: false,
+                is_boss: false,
+            }),
+        };
+        let mut coop_q = Coop::default();
+        let mut batch_pkt = base_pkt.clone();
+        batch_pkt.painting = None;
+        batch_pkt.world_events = (1..=14u32).map(|id| make_big_world(id, 1800)).collect();
+        batch_pkt.world_events.push(WorldEvent { id: 15, course: 0, stage: 1, change: crate::albw_world::WorldChange::Progress(prog_step) });
+        coop_q.pending_world_events = batch_pkt.world_events.iter().cloned().collect();
+        assert!(batch_pkt.encode().len() > zakuro_core::room::LARGEST);
+        let trimmed = fit_coop_packet(&mut batch_pkt).expect("trimmed batch fits");
+        assert!(trimmed.len() <= MAX_COOP_BODY);
+        assert!(batch_pkt.tools.is_empty() && batch_pkt.projectiles.is_empty() && batch_pkt.effects.is_empty());
+        assert!(!batch_pkt.world_events.is_empty() && batch_pkt.world_events.len() < 15);
+        assert_eq!(batch_pkt.world_events[0].id, 1);
+        assert_eq!(coop_q.pending_world_events.len(), 15);
+        assert!(matches!(coop_q.pending_world_events.back().unwrap().change, crate::albw_world::WorldChange::Progress(ev) if ev == prog_step));
+
+        let mut single_huge = base_pkt;
+        single_huge.painting = None;
+        single_huge.world_events = vec![make_big_world(1, 25_000)];
+        let skipped = fit_coop_packet(&mut single_huge).expect("skips single huge world event safely");
+        assert!(skipped.len() <= MAX_COOP_BODY);
+        assert!(single_huge.world_events.is_empty());
+    }
+
+    #[test]
+    fn ravio_micro_disconnect_grace_protects_rentals_without_hiding_real_wipes() {
+        let (mut memory, heap, _block, _game, player) = setup_efx_test_world();
+        assert!(write_f32(&mut memory, player + crate::albw_native::OFF_ACTOR_POS_X, 20.0));
+        assert!(write_f32(&mut memory, player + crate::albw_native::OFF_ACTOR_POS_Z, 50.0));
+        assert!(write_u32(&mut memory, crate::albw_native::SCRATCH_HOOK_VERSION, HOOK_LIFE));
+        let (world_block, world_reset) = ensure_world_block(&mut memory, heap).unwrap();
+        let (prog_block, prog_reset) = ensure_prog_block(&mut memory, heap).unwrap();
+        let t0 = Instant::now();
+        let mac_b: Mac = [0x02, 0x5A, 0x4B, 0, 0, 2];
+        let mac_c: Mac = [0x02, 0x5A, 0x4B, 0, 0, 3];
+        let snap = AlbwSnapshot::read(&mut memory);
+        let mk_pkt = |tag: u32, life: u8| Packet {
+            protocol: PROTOCOL,
+            program: albw_native::TITLE_ID,
+            sequence: 1,
+            frame: 10,
+            sender_tag: tag,
+            colour: 0,
+            pose: Some(pose(20.0, 0)),
+            anim_events: Vec::new(),
+            anim_acks: Vec::new(),
+            effects: Vec::new(),
+            effect_events: Vec::new(),
+            effect_acks: Vec::new(),
+            sound_events: Vec::new(),
+            sound_acks: Vec::new(),
+            world_events: Vec::new(),
+            world_acks: Vec::new(),
+            wallet_msgs: Vec::new(),
+            resources: None,
+            pushes: Vec::new(),
+            life,
+            revive: 0,
+            painting: None,
+            enemies: Vec::new(),
+            tools: Vec::new(),
+            projectiles: Vec::new(),
+            push_blocks: Vec::new(),
+            boss_arena: None,
+        };
+        let prg_suppress_reclaim = 0x00B8u32;
+        let check = |coop: &mut Coop, mem: &mut Memory, at: Instant, expected: bool| {
+            coop.life_frame(mem, &snap, at);
+            assert_eq!(coop.progress.suppress_reclaim(), expected);
+            assert_eq!(read_u32(mem, prog_block + prg_suppress_reclaim), Some(u32::from(expected)));
+        };
+
+        let mut coop = Coop::default();
+        coop.world.attach(&mut memory, world_block, world_reset);
+        coop.progress.attach(&mut memory, prog_block, prog_reset);
+
+        coop.lives.life = Life::Fallen;
+        check(&mut coop, &mut memory, t0, false);
+
+        coop.heard(mac_b, mk_pkt(200, Life::Alive.wire()), t0);
+        check(&mut coop, &mut memory, t0, true);
+
+        let drop1 = t0 + SILENT;
+        coop.evict_silent_peers(drop1);
+        assert!(coop.peers.is_empty());
+        check(&mut coop, &mut memory, drop1, true);
+        check(&mut coop, &mut memory, drop1 + Duration::from_secs(20), true);
+
+        let back_alive = drop1 + Duration::from_secs(5);
+        coop.heard(mac_b, mk_pkt(200, Life::Alive.wire()), back_alive);
+        assert!(coop.living_peer_grace.is_empty());
+        check(&mut coop, &mut memory, back_alive, true);
+
+        let drop2 = back_alive + SILENT;
+        coop.evict_silent_peers(drop2);
+        check(&mut coop, &mut memory, drop2, true);
+        let back_fallen = drop2 + Duration::from_secs(2);
+        coop.heard(mac_b, mk_pkt(201, Life::Fallen.wire()), back_fallen);
+        assert!(coop.living_peer_grace.is_empty());
+        check(&mut coop, &mut memory, back_fallen, false);
+
+        coop.evict_silent_peers(back_fallen + SILENT);
+        assert!(coop.living_peer_grace.is_empty());
+        check(&mut coop, &mut memory, back_fallen + SILENT, false);
+
+        let t1 = back_fallen + SILENT + Duration::from_secs(1);
+        coop.lives.life = Life::Spectating;
+        coop.heard(mac_b, mk_pkt(202, Life::Alive.wire()), t1);
+        check(&mut coop, &mut memory, t1, true);
+        let drop_spec = t1 + SILENT;
+        coop.evict_silent_peers(drop_spec);
+        check(&mut coop, &mut memory, drop_spec, true);
+        check(&mut coop, &mut memory, drop_spec + LIVING_PEER_DROP_GRACE, false);
+
+        let t2 = drop_spec + LIVING_PEER_DROP_GRACE + Duration::from_secs(1);
+        coop.lives.life = Life::Fallen;
+        coop.heard(mac_b, mk_pkt(203, Life::Fallen.wire()), t2);
+        coop.heard(mac_c, mk_pkt(300, Life::Alive.wire()), t2);
+        check(&mut coop, &mut memory, t2, true);
+        coop.peers.get_mut(&mac_b).unwrap().heard = t2 + SILENT;
+        let drop_c = t2 + SILENT;
+        coop.evict_silent_peers(drop_c);
+        assert!(coop.peers.contains_key(&mac_b) && !coop.peers.contains_key(&mac_c));
+        check(&mut coop, &mut memory, drop_c, true);
+        coop.heard(mac_c, mk_pkt(300, Life::Fallen.wire()), drop_c + Duration::from_secs(1));
+        check(&mut coop, &mut memory, drop_c + Duration::from_secs(1), false);
+
+        let t3 = drop_c + Duration::from_secs(2);
+        coop.heard(mac_c, mk_pkt(301, Life::Alive.wire()), t3);
+        coop.evict_silent_peers(t3 + SILENT);
+        assert!(!coop.living_peer_grace.is_empty());
+        coop.stop(&mut memory);
+        assert!(coop.living_peer_grace.is_empty());
+        coop.progress.attach(&mut memory, prog_block, prog_reset);
+        coop.lives.life = Life::Fallen;
+        check(&mut coop, &mut memory, t3 + SILENT, false);
+    }
+
+    fn setup_prog_coop_node(tag: u32, x: f32, z: f32, hp: u8, stamina: f32) -> (Coop, Memory, u32, u32, u32, AlbwSnapshot) {
+        let (mut memory, heap, _block, _game, player) = setup_efx_test_world();
+        assert!(write_f32(&mut memory, player + crate::albw_native::OFF_ACTOR_POS_X, x));
+        assert!(write_f32(&mut memory, player + crate::albw_native::OFF_ACTOR_POS_Z, z));
+        assert!(crate::albw_native::write_u8(&mut memory, player + 0x598, hp));
+        assert!(crate::albw_native::write_u8(&mut memory, player + 0x599, 12));
+        assert!(write_f32(&mut memory, player + 0x5F8, stamina));
+        assert!(write_u32(&mut memory, crate::albw_native::SCRATCH_HOOK_VERSION, crate::albw_prog::HOOK_PROG));
+        let (world_block, world_reset) = ensure_world_block(&mut memory, heap).unwrap();
+        let (prog_block, prog_reset) = ensure_prog_block(&mut memory, heap).unwrap();
+        let snap = AlbwSnapshot::read(&mut memory);
+        let mut coop = Coop::default();
+        coop.sender_tag = tag;
+        coop.world.attach(&mut memory, world_block, world_reset);
+        coop.progress.attach(&mut memory, prog_block, prog_reset);
+        (coop, memory, heap, prog_block, player, snap)
+    }
+
+    fn make_snap_test_pkt(tag: u32, frame: u32, world_events: Vec<WorldEvent>) -> Packet {
+        Packet {
+            protocol: PROTOCOL,
+            program: albw_native::TITLE_ID,
+            sequence: frame,
+            frame,
+            sender_tag: tag,
+            colour: 0,
+            pose: Some(pose(5.0, 0)),
+            anim_events: Vec::new(),
+            anim_acks: Vec::new(),
+            effects: Vec::new(),
+            effect_events: Vec::new(),
+            effect_acks: Vec::new(),
+            sound_events: Vec::new(),
+            sound_acks: Vec::new(),
+            world_events,
+            world_acks: Vec::new(),
+            wallet_msgs: Vec::new(),
+            resources: None,
+            pushes: Vec::new(),
+            life: Life::Alive.wire(),
+            revive: 0,
+            painting: None,
+            enemies: Vec::new(),
+            tools: Vec::new(),
+            projectiles: Vec::new(),
+            push_blocks: Vec::new(),
+            boss_arena: None,
+        }
+    }
+
+    fn pump_sn1_pair(
+        a: &mut Coop,
+        a_mac: Mac,
+        b: &mut Coop,
+        b_mac: Mac,
+        now: Instant,
+    ) -> usize {
+        let mut moved = 0usize;
+        if let Some(sf) = a.next_outgoing_snap_frame(now) {
+            let pkt = a.build_snap_control_packet(albw_native::TITLE_ID);
+            let bytes = pkt.encode_with_snap(Some(&sf));
+            let (dec_pkt, dec_sf) = Packet::decode_with_snap(&bytes, albw_native::TITLE_ID).expect("decodes a->b");
+            b.heard_with_snap(a_mac, dec_pkt, dec_sf, now);
+            moved += 1;
+        }
+        if let Some(sf) = b.next_outgoing_snap_frame(now) {
+            let pkt = b.build_snap_control_packet(albw_native::TITLE_ID);
+            let bytes = pkt.encode_with_snap(Some(&sf));
+            let (dec_pkt, dec_sf) = Packet::decode_with_snap(&bytes, albw_native::TITLE_ID).expect("decodes b->a");
+            a.heard_with_snap(b_mac, dec_pkt, dec_sf, now);
+            moved += 1;
+        }
+        moved
+    }
+
+    fn decode_prog_snap(coop: &Coop) -> crate::albw_prog::ProgSnapshot {
+        let bytes = coop.progress.build_snapshot(1).expect("snapshot builds");
+        crate::albw_prog::ProgSnapshot::decode_checked(&bytes).expect("snapshot decodes")
+    }
+
+    #[test]
+    fn a_and_b_progress_b_leaves_then_c_joins_a_receives_b_progress() {
+        use crate::albw_prog::{BottleAction, ProgChange, ProgEvent};
+
+        let mac_a: Mac = [0x02, 0x5A, 0x4B, 0, 0, 1];
+        let mac_b: Mac = [0x02, 0x5A, 0x4B, 0, 0, 2];
+        let mac_c: Mac = [0x02, 0x5A, 0x4B, 0, 0, 3];
+        let t0 = Instant::now();
+
+        let (mut a, mut a_mem, a_heap, _, _, a_snap) = setup_prog_coop_node(101, 10.0, 20.0, 12, 100.0);
+        let (mut b, mut b_mem, b_heap, _, _, b_snap) = setup_prog_coop_node(202, 15.0, 25.0, 12, 100.0);
+        let (mut c, mut c_mem, c_heap, _, c_player, c_snap) = setup_prog_coop_node(303, 99.0, 77.0, 9, 42.5);
+
+        a.progress.apply(&ProgEvent { sender: 101, id: 1, change: ProgChange::Flag { course: 0, stage: 1, kind: 3, index: 0, value: true } }, true);
+        a.progress.apply(&ProgEvent { sender: 101, id: 2, change: ProgChange::Slot { slot: 0, level: 2, stamina_scroll: false } }, true);
+        a.progress.apply(&ProgEvent { sender: 101, id: 3, change: ProgChange::Heart { container: true, source: None } }, true);
+
+        let b_events = vec![
+            ProgEvent { sender: 202, id: 1, change: ProgChange::Flag { course: 2, stage: 3, kind: 3, index: 12, value: true } },
+            ProgEvent { sender: 202, id: 2, change: ProgChange::Slot { slot: 3, level: 1, stamina_scroll: false } },
+            ProgEvent { sender: 202, id: 3, change: ProgChange::MaiamaiAdd { source: None } },
+            ProgEvent { sender: 202, id: 4, change: ProgChange::Bottle { action: BottleAction::Empty, source: None } },
+            ProgEvent { sender: 202, id: 5, change: ProgChange::Heart { container: false, source: None } },
+        ];
+        let world_evs: Vec<WorldEvent> = b_events
+            .iter()
+            .enumerate()
+            .map(|(i, &ev)| WorldEvent { id: (i + 1) as u32, course: 2, stage: 3, change: crate::albw_world::WorldChange::Progress(ev) })
+            .collect();
+        let pkt_b = make_snap_test_pkt(202, 1, world_evs);
+        let bytes_b = pkt_b.encode_with_snap(None);
+        let (dec_b, _) = Packet::decode_with_snap(&bytes_b, albw_native::TITLE_ID).unwrap();
+        a.heard_with_snap(mac_b, dec_b, None, t0);
+        b.heard_with_snap(mac_a, make_snap_test_pkt(101, 1, Vec::new()), None, t0);
+        a.progress_frame(&mut a_mem, &a_snap, a_heap, 101, t0);
+        b.progress_frame(&mut b_mem, &b_snap, b_heap, 202, t0);
+
+        a.evict_silent_peers(t0 + SILENT);
+        assert!(a.peers.is_empty());
+
+        let t1 = t0 + SILENT + Duration::from_secs(1);
+        a.heard_with_snap(mac_c, make_snap_test_pkt(303, 1, Vec::new()), None, t1);
+        c.heard_with_snap(mac_a, make_snap_test_pkt(101, 2, Vec::new()), None, t1);
+        a.progress_frame(&mut a_mem, &a_snap, a_heap, 101, t1);
+        for step in 0..8 {
+            let at = t1 + Duration::from_millis(step * 20);
+            if pump_sn1_pair(&mut a, mac_a, &mut c, mac_c, at) == 0 {
+                break;
+            }
+        }
+        c.progress_frame(&mut c_mem, &c_snap, c_heap, 303, t1 + Duration::from_millis(200));
+
+        let c_state = decode_prog_snap(&c);
+        assert!(c_state.course_flags.contains(&(0, 0)));
+        assert!(c_state.course_flags.contains(&(2, 12)));
+        assert_eq!(c_state.slots.get(&0).copied(), Some(2));
+        assert_eq!(c_state.slots.get(&3).copied(), Some(1));
+        assert_eq!(c_state.max_health, 16);
+        assert_eq!(c_state.heart_pieces, 1);
+        assert_eq!(c_state.maiamai_total, 1);
+        assert_eq!(c_state.bottles, 1);
+        assert_eq!(read_u8(&mut c_mem, c_player + 0x598), Some(9));
+        assert_eq!(read_f32(&mut c_mem, c_player + 0x5F8), Some(42.5));
+        assert_eq!(read_f32(&mut c_mem, c_player + crate::albw_native::OFF_ACTOR_POS_X), Some(99.0));
+        assert_eq!(read_f32(&mut c_mem, c_player + crate::albw_native::OFF_ACTOR_POS_Z), Some(77.0));
+    }
+
+    #[test]
+    fn snapshot_transfer_handles_over_1024_events_after_log_eviction() {
+        let mac_a: Mac = [0x02, 0x5A, 0x4B, 0, 0, 1];
+        let mac_c: Mac = [0x02, 0x5A, 0x4B, 0, 0, 3];
+        let t0 = Instant::now();
+        let (mut a, mut a_mem, a_heap, _, _, a_snap) = setup_prog_coop_node(111, 0.0, 0.0, 12, 100.0);
+        let (mut c, mut c_mem, c_heap, _, _, c_snap) = setup_prog_coop_node(333, 0.0, 0.0, 12, 100.0);
+
+        let total = 4000u32;
+        for i in 0..total {
+            let course = (i / 256) as u8;
+            let index = (i % 256) as u16;
+            a.progress.apply(&test_prog_event(111, i + 1, course, index), true);
+        }
+        assert!(a.progress.told().len() <= 1024);
+
+        let raw = a.progress.build_snapshot(1).unwrap();
+        assert!(raw.len() > SNAP_CHUNK_MAX);
+
+        a.heard_with_snap(mac_c, make_snap_test_pkt(333, 1, Vec::new()), None, t0);
+        c.heard_with_snap(mac_a, make_snap_test_pkt(111, 1, Vec::new()), None, t0);
+        a.progress_frame(&mut a_mem, &a_snap, a_heap, 111, t0);
+        for step in 0..20 {
+            let at = t0 + Duration::from_millis(step * 20);
+            if pump_sn1_pair(&mut a, mac_a, &mut c, mac_c, at) == 0 {
+                break;
+            }
+        }
+        c.progress_frame(&mut c_mem, &c_snap, c_heap, 333, t0 + Duration::from_millis(500));
+
+        let c_state = decode_prog_snap(&c);
+        assert_eq!(c_state.course_flags.len(), total as usize);
+        assert!(c_state.course_flags.contains(&(0, 0)));
+        assert!(c_state.course_flags.contains(&(15, 159)));
+    }
+
+    #[test]
+    fn snapshot_transfer_handles_concurrent_deltas_without_double_apply() {
+        use crate::albw_prog::{ProgChange, ProgEvent};
+
+        let mac_a: Mac = [0x02, 0x5A, 0x4B, 0, 0, 1];
+        let mac_c: Mac = [0x02, 0x5A, 0x4B, 0, 0, 3];
+        let t0 = Instant::now();
+        let (mut a, mut a_mem, a_heap, _, _, a_snap) = setup_prog_coop_node(120, 0.0, 0.0, 12, 100.0);
+        let (mut c, mut c_mem, c_heap, _, _, c_snap) = setup_prog_coop_node(320, 0.0, 0.0, 12, 100.0);
+
+        for i in 0..4000u32 {
+            a.progress.apply(&test_prog_event(120, i + 1, (i / 256) as u8, (i % 256) as u16), true);
+        }
+        let maiamai_1 = ProgEvent { sender: 120, id: 4001, change: ProgChange::MaiamaiAdd { source: None } };
+        let heart_1 = ProgEvent { sender: 120, id: 4002, change: ProgChange::Heart { container: false, source: None } };
+        let maiamai_2 = ProgEvent { sender: 120, id: 4003, change: ProgChange::MaiamaiAdd { source: None } };
+        a.progress.apply(&maiamai_1, true);
+        a.progress.apply(&heart_1, true);
+
+        a.heard_with_snap(mac_c, make_snap_test_pkt(320, 1, Vec::new()), None, t0);
+        c.heard_with_snap(mac_a, make_snap_test_pkt(120, 1, Vec::new()), None, t0);
+        a.progress_frame(&mut a_mem, &a_snap, a_heap, 120, t0);
+
+        let sf0 = a.next_outgoing_snap_frame(t0).unwrap();
+        let b0 = a.build_snap_control_packet(albw_native::TITLE_ID).encode_with_snap(Some(&sf0));
+        let (dp0, ds0) = Packet::decode_with_snap(&b0, albw_native::TITLE_ID).unwrap();
+        c.heard_with_snap(mac_a, dp0, ds0, t0);
+        assert!(c.has_active_incoming_snap());
+
+        let live_deltas = vec![
+            WorldEvent { id: 1, course: 0, stage: 1, change: crate::albw_world::WorldChange::Progress(maiamai_1) },
+            WorldEvent { id: 2, course: 0, stage: 1, change: crate::albw_world::WorldChange::Progress(heart_1) },
+            WorldEvent { id: 3, course: 0, stage: 1, change: crate::albw_world::WorldChange::Progress(maiamai_2) },
+        ];
+        c.heard_with_snap(mac_a, make_snap_test_pkt(120, 2, live_deltas), None, t0 + Duration::from_millis(10));
+        c.progress_frame(&mut c_mem, &c_snap, c_heap, 320, t0 + Duration::from_millis(10));
+        assert_eq!(c.deferred_progress.len(), 3);
+
+        for step in 1..20 {
+            let at = t0 + Duration::from_millis(step * 20);
+            if pump_sn1_pair(&mut a, mac_a, &mut c, mac_c, at) == 0 {
+                break;
+            }
+        }
+        c.progress_frame(&mut c_mem, &c_snap, c_heap, 320, t0 + Duration::from_millis(500));
+
+        let c_state = decode_prog_snap(&c);
+        assert_eq!(c_state.maiamai_total, 2);
+        assert_eq!(c_state.heart_pieces, 1);
+        assert!(c.deferred_progress.is_empty());
+    }
+
+    #[test]
+    fn snapshot_transfer_handles_duplicates_out_of_order_crc_error_and_reconnect() {
+        let mac_a: Mac = [0x02, 0x5A, 0x4B, 0, 0, 1];
+        let mac_c: Mac = [0x02, 0x5A, 0x4B, 0, 0, 3];
+        let t0 = Instant::now();
+        let (mut a, mut a_mem, a_heap, _, _, a_snap) = setup_prog_coop_node(130, 0.0, 0.0, 12, 100.0);
+        let (mut c, mut c_mem, c_heap, _, _, c_snap) = setup_prog_coop_node(330, 0.0, 0.0, 12, 100.0);
+
+        for i in 0..4000u32 {
+            a.progress.apply(&test_prog_event(130, i + 1, (i / 256) as u8, (i % 256) as u16), true);
+        }
+        a.heard_with_snap(mac_c, make_snap_test_pkt(330, 1, Vec::new()), None, t0);
+        c.heard_with_snap(mac_a, make_snap_test_pkt(130, 1, Vec::new()), None, t0);
+        a.progress_frame(&mut a_mem, &a_snap, a_heap, 130, t0);
+
+        let mut chunks = Vec::new();
+        while let Some(sf) = a.next_outgoing_snap_frame(t0) {
+            chunks.push(sf);
+        }
+        assert!(chunks.len() >= 2);
+        let first_epoch = match &chunks[0] {
+            SnapFrame::Chunk { epoch, .. } => *epoch,
+            _ => panic!("expected chunk"),
+        };
+
+        let mut bad = chunks.clone();
+        if let SnapFrame::Chunk { data, .. } = &mut bad[0] {
+            data[0] ^= 0xFF;
+        }
+        for sf in bad {
+            c.heard_with_snap(mac_a, a.build_snap_control_packet(albw_native::TITLE_ID), Some(sf), t0);
+        }
+        assert!(c.assembled_snaps.is_empty());
+        let req = c.next_outgoing_snap_frame(t0 + Duration::from_millis(10)).expect("requests retry");
+        assert_eq!(req, SnapFrame::Request { target_tag: 130 });
+        a.heard_with_snap(mac_c, c.build_snap_control_packet(albw_native::TITLE_ID), Some(req), t0 + Duration::from_millis(10));
+
+        let mut retry_chunks = Vec::new();
+        while let Some(sf) = a.next_outgoing_snap_frame(t0 + Duration::from_millis(20)) {
+            retry_chunks.push(sf);
+        }
+        let retry_epoch = match &retry_chunks[0] {
+            SnapFrame::Chunk { epoch, .. } => *epoch,
+            _ => panic!("expected chunk"),
+        };
+        assert!(retry_epoch > first_epoch);
+
+        c.heard_with_snap(mac_a, a.build_snap_control_packet(albw_native::TITLE_ID), Some(retry_chunks[1].clone()), t0 + Duration::from_millis(30));
+        let gap_ack = c.next_outgoing_snap_frame(t0 + Duration::from_millis(40)).expect("gap ack");
+        assert!(matches!(gap_ack, SnapFrame::Ack { epoch, received_up_to: 0, ref missing, done: false, .. } if epoch == retry_epoch && missing.contains(&0)));
+
+        let t_drop = t0 + Duration::from_millis(40) + SILENT;
+        a.evict_silent_peers(t_drop);
+        c.evict_silent_peers(t_drop);
+        assert!(a.outgoing_snaps.is_empty());
+        assert!(!c.has_active_incoming_snap());
+
+        let t_re = t_drop + Duration::from_secs(1);
+        a.heard_with_snap(mac_c, make_snap_test_pkt(330, 2, Vec::new()), None, t_re);
+        c.heard_with_snap(mac_a, make_snap_test_pkt(130, 2, Vec::new()), None, t_re);
+        a.progress_frame(&mut a_mem, &a_snap, a_heap, 130, t_re);
+        let sf_dup = a.next_outgoing_snap_frame(t_re).unwrap();
+        c.heard_with_snap(mac_a, a.build_snap_control_packet(albw_native::TITLE_ID), Some(sf_dup.clone()), t_re);
+        c.heard_with_snap(mac_a, a.build_snap_control_packet(albw_native::TITLE_ID), Some(sf_dup), t_re);
+        for step in 1..20 {
+            let at = t_re + Duration::from_millis(step * 20);
+            if pump_sn1_pair(&mut a, mac_a, &mut c, mac_c, at) == 0 {
+                break;
+            }
+        }
+        c.progress_frame(&mut c_mem, &c_snap, c_heap, 330, t_re + Duration::from_millis(500));
+        assert_eq!(decode_prog_snap(&c).course_flags.len(), 4000);
+    }
+
+    #[test]
+    fn sn1_trailer_is_ignored_by_legacy_protocol_17_fx1_only_decoder_and_fits_64kib() {
+        #[derive(Serialize)]
+        #[allow(dead_code)]
+        enum FromRoomMirror {
+            Welcome { mac: Mac, name: String },
+            Refused(String),
+            Members(Vec<u8>),
+            Packet { from: Mac, body: Vec<u8> },
+            Coop { from: Mac, body: Vec<u8> },
+        }
+
+        fn legacy_decode(bytes: &[u8], program: u64) -> Option<Packet> {
+            let (mut packet, tail) = postcard::take_from_bytes::<Packet>(bytes).ok()?;
+            if let Some(fx) = tail.strip_prefix(b"FX1") {
+                let (hidden, mut rest) = postcard::take_from_bytes::<bool>(fx).ok()?;
+                if hidden {
+                    packet.pose.as_mut()?.visual.as_mut()?.hidden = true;
+                }
+                for p in &mut packet.projectiles {
+                    if p.kind == crate::albw_item::KIND_FIRE_PILLAR {
+                        (p.flame, rest) = postcard::take_from_bytes(rest).ok()?;
+                    }
+                }
+                if !rest.is_empty() {
+                    return None;
+                }
+            }
+            (packet.protocol == PROTOCOL && packet.program == program).then_some(packet)
+        }
+
+        let chunk = SnapFrame::Chunk {
+            target_tag: 77,
+            epoch: 3,
+            chunk_idx: 0,
+            chunk_count: 2,
+            total_len: (SNAP_CHUNK_MAX + 512) as u32,
+            crc32: 0x1234_5678,
+            data: vec![0xAB; SNAP_CHUNK_MAX],
+        };
+        let mut pkt = make_snap_test_pkt(11, 5, Vec::new());
+        let (bytes, carried) = fit_coop_packet_with_snap(&mut pkt, Some(&chunk)).expect("fits");
+        assert!(carried);
+        assert!(bytes.len() <= MAX_COOP_BODY);
+        let wrapped = postcard::to_allocvec(&FromRoomMirror::Coop { from: [2, 0, 0, 0, 0, 1], body: bytes.clone() }).unwrap();
+        assert!(wrapped.len() <= zakuro_core::room::LARGEST);
+        assert_eq!(legacy_decode(&bytes, albw_native::TITLE_ID).unwrap(), pkt);
+        let (dec_pkt, dec_sf) = Packet::decode_with_snap(&bytes, albw_native::TITLE_ID).unwrap();
+        assert_eq!(dec_pkt, pkt);
+        assert_eq!(dec_sf, Some(chunk.clone()));
+
+        let mut hidden_pkt = make_snap_test_pkt(11, 6, Vec::new());
+        hidden_pkt.pose.as_mut().unwrap().visual = Some(Visual {
+            hidden: true,
+            sword: 0,
+            sword_visible: false,
+            shield: 0,
+            shield_visible: false,
+            gloves: 0,
+            boots: false,
+            merged: false,
+            scale: [1.0; 3],
+            matrix: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            layers: [None, None],
+            held: [None, None],
+            look: None,
+        });
+        let fx_only = hidden_pkt.encode_with_snap(Some(&chunk));
+        let (dec_fx, dec_fx_sf) = Packet::decode_with_snap(&fx_only, albw_native::TITLE_ID).unwrap();
+        assert!(dec_fx.pose.unwrap().visual.unwrap().hidden);
+        assert!(dec_fx_sf.is_none());
+
+        let mut mixed = fx_only;
+        mixed.extend_from_slice(SNAP_MAGIC);
+        mixed.extend_from_slice(&postcard::to_allocvec(&chunk).unwrap());
+        assert!(Packet::decode_with_snap(&mixed, albw_native::TITLE_ID).is_none());
+
+        let base = pkt.encode();
+        for bad_sf in [
+            SnapFrame::Chunk {
+                target_tag: 77,
+                epoch: 1,
+                chunk_idx: 2,
+                chunk_count: 2,
+                total_len: (SNAP_CHUNK_MAX + 1) as u32,
+                crc32: 0,
+                data: vec![1],
+            },
+            SnapFrame::Chunk {
+                target_tag: 77,
+                epoch: 1,
+                chunk_idx: 0,
+                chunk_count: SNAP_MAX_CHUNKS + 1,
+                total_len: (crate::albw_prog::SNAPSHOT_MAX_BYTES + 1) as u32,
+                crc32: 0,
+                data: vec![1; SNAP_CHUNK_MAX],
+            },
+            SnapFrame::Ack {
+                target_tag: 77,
+                epoch: 1,
+                received_up_to: 0,
+                missing: (0..=SNAP_MISSING_CAP as u16).collect(),
+                done: false,
+            },
+        ] {
+            let mut bad_bytes = base.clone();
+            bad_bytes.extend_from_slice(SNAP_MAGIC);
+            bad_bytes.extend_from_slice(&postcard::to_allocvec(&bad_sf).unwrap());
+            assert!(Packet::decode(&bad_bytes, albw_native::TITLE_ID).is_none());
+        }
+    }
+
+    #[test]
+    fn snapshot_sync_preserves_individual_state_and_legacy_fallback() {
+        let mac_l: Mac = [0x02, 0x5A, 0x4B, 0, 0, 9];
+        let t0 = Instant::now();
+        let (mut a, mut a_mem, a_heap, prog_block, a_player, a_snap) = setup_prog_coop_node(140, 11.0, 22.0, 7, 33.0);
+
+        let slot = prog_block + (crate::albw_prog::PRG_CAP_BASE + crate::albw_prog::PRG_CAP_SIZE) as u32;
+        assert!(write_u32(&mut a_mem, slot + crate::albw_prog::CAP_SEQ as u32, 1));
+        assert!(write_u32(&mut a_mem, slot + crate::albw_prog::CAP_TYPE as u32, crate::albw_prog::CAP_TYPE_FLAG));
+        assert!(write_u32(&mut a_mem, slot + crate::albw_prog::CAP_A as u32, 3));
+        assert!(write_u32(&mut a_mem, slot + crate::albw_prog::CAP_B as u32, 5));
+        assert!(write_u32(&mut a_mem, slot + crate::albw_prog::CAP_C as u32, 1));
+        assert!(write_u32(&mut a_mem, slot + crate::albw_prog::CAP_COURSE as u32, 0));
+        assert!(write_u32(&mut a_mem, slot + crate::albw_prog::CAP_STAGE as u32, 1));
+        assert!(write_u32(&mut a_mem, slot + crate::albw_prog::CAP_CALLER_LR as u32, 0));
+        assert!(write_u32(&mut a_mem, prog_block + crate::albw_prog::PRG_CAP_HEAD as u32, 1));
+        a.progress_frame(&mut a_mem, &a_snap, a_heap, 140, t0);
+        a.pending_world_events.clear();
+
+        a.heard_with_snap(mac_l, make_snap_test_pkt(999, 1, Vec::new()), None, t0);
+        a.progress_frame(&mut a_mem, &a_snap, a_heap, 140, t0);
+        assert!(a.outgoing_snaps.contains_key(&999));
+        assert!(a.pending_world_events.is_empty());
+
+        a.snap_last_paused_at = Some(t0);
+        a.shift_snap_timers(Duration::from_secs(60));
+        a.progress_frame(&mut a_mem, &a_snap, a_heap, 140, t0 + Duration::from_secs(60));
+        assert!(a.outgoing_snaps.contains_key(&999));
+        assert!(a.pending_world_events.is_empty());
+
+        a.progress_frame(&mut a_mem, &a_snap, a_heap, 140, t0 + Duration::from_secs(60) + SNAP_LEGACY_FALLBACK);
+        assert!(!a.outgoing_snaps.contains_key(&999));
+        assert_eq!(a.pending_world_events.len(), 1);
+        assert!(matches!(a.pending_world_events[0].change, crate::albw_world::WorldChange::Progress(ev) if ev.sender == 140 && ev.id == 1));
+        assert_eq!(read_u8(&mut a_mem, a_player + 0x598), Some(7));
+        assert_eq!(read_f32(&mut a_mem, a_player + 0x5F8), Some(33.0));
+        assert_eq!(read_f32(&mut a_mem, a_player + crate::albw_native::OFF_ACTOR_POS_X), Some(11.0));
+        assert_eq!(read_f32(&mut a_mem, a_player + crate::albw_native::OFF_ACTOR_POS_Z), Some(22.0));
+    }
+
+    #[test]
+    fn stale_snapshot_with_lower_or_equal_epoch_is_rejected_before_apply() {
+        let mac_a: Mac = [0x02, 0x5A, 0x4B, 0, 0, 1];
+        let t0 = Instant::now();
+        let (mut a, _, _, _, _, _) = setup_prog_coop_node(150, 0.0, 0.0, 12, 100.0);
+        let (mut c, mut c_mem, c_heap, _, _, c_snap) = setup_prog_coop_node(350, 0.0, 0.0, 12, 100.0);
+        c.heard_with_snap(mac_a, make_snap_test_pkt(150, 1, Vec::new()), None, t0);
+
+        a.progress.apply(&test_prog_event(150, 1, 0, 10), true);
+        let snap_5 = a.progress.build_snapshot(5).unwrap();
+        let chunk = |epoch: u64, data: &[u8]| SnapFrame::Chunk {
+            target_tag: 350,
+            epoch,
+            chunk_idx: 0,
+            chunk_count: 1,
+            total_len: data.len() as u32,
+            crc32: crate::albw_prog::crc32(data),
+            data: data.to_vec(),
+        };
+
+        c.handle_snap_frame(mac_a, 150, chunk(5, &snap_5), t0);
+        c.progress_frame(&mut c_mem, &c_snap, c_heap, 350, t0);
+        assert!(decode_prog_snap(&c).course_flags.contains(&(0, 10)));
+        assert_eq!(c.last_applied_snap_epoch.get(&150).map(|&(e, _)| e), Some(5));
+        c.pending_snap_frames.clear();
+
+        a.progress.apply(&test_prog_event(150, 2, 0, 11), true);
+        let snap_extra = a.progress.build_snapshot(4).unwrap();
+
+        c.handle_snap_frame(mac_a, 150, chunk(4, &snap_extra), t0 + Duration::from_millis(10));
+        assert!(c.assembled_snaps.is_empty());
+        assert!(c.pending_snap_frames.is_empty());
+
+        c.handle_snap_frame(mac_a, 150, chunk(5, &snap_extra), t0 + Duration::from_millis(20));
+        assert!(c.assembled_snaps.is_empty());
+        assert!(matches!(c.pending_snap_frames.pop_front(), Some(SnapFrame::Ack { target_tag: 150, epoch: 5, done: true, .. })));
+
+        c.assembled_snaps.push_back((mac_a, 150, 4, snap_extra.clone()));
+        c.progress_frame(&mut c_mem, &c_snap, c_heap, 350, t0 + Duration::from_millis(30));
+        assert!(!decode_prog_snap(&c).course_flags.contains(&(0, 11)));
+
+        let snap_6 = a.progress.build_snapshot(6).unwrap();
+        c.handle_snap_frame(mac_a, 150, chunk(6, &snap_6), t0 + Duration::from_millis(40));
+        c.progress_frame(&mut c_mem, &c_snap, c_heap, 350, t0 + Duration::from_millis(40));
+        assert!(decode_prog_snap(&c).course_flags.contains(&(0, 11)));
+        assert_eq!(c.last_applied_snap_epoch.get(&150).map(|&(e, _)| e), Some(6));
+    }
+
+    #[test]
+    fn wiped_ravio_rental_is_not_resurrected_by_stale_snapshot_or_reattach() {
+        use crate::albw_prog::{ProgChange, ProgEvent};
+
+        let mac_a: Mac = [0x02, 0x5A, 0x4B, 0, 0, 1];
+        let mac_b: Mac = [0x02, 0x5A, 0x4B, 0, 0, 2];
+        let t0 = Instant::now();
+        let (mut a, mut a_mem, a_heap, a_prog_block, _, a_snap) = setup_prog_coop_node(160, 0.0, 0.0, 12, 100.0);
+        let (mut b, mut b_mem, b_heap, _, _, b_snap) = setup_prog_coop_node(260, 0.0, 0.0, 12, 100.0);
+        let (mut c, mut c_mem, c_heap, c_prog_block, c_player, c_snap) = setup_prog_coop_node(360, 0.0, 0.0, 12, 100.0);
+
+        let rent_ev = ProgEvent { sender: 160, id: 1, change: ProgChange::Slot { slot: 3, level: 1, stamina_scroll: false } };
+        a.progress.apply(&rent_ev, true);
+        b.progress.apply(&rent_ev, true);
+        c.progress.apply(&rent_ev, true);
+        a.progress_frame(&mut a_mem, &a_snap, a_heap, 160, t0);
+        b.progress_frame(&mut b_mem, &b_snap, b_heap, 260, t0);
+        c.progress_frame(&mut c_mem, &c_snap, c_heap, 360, t0);
+        let stale_b_snap = b.progress.build_snapshot(1).unwrap();
+
+        let slot_addr = a_prog_block + (crate::albw_prog::PRG_CAP_BASE + crate::albw_prog::PRG_CAP_SIZE) as u32;
+        assert!(write_u32(&mut a_mem, slot_addr + crate::albw_prog::CAP_SEQ as u32, 1));
+        assert!(write_u32(&mut a_mem, slot_addr + crate::albw_prog::CAP_TYPE as u32, crate::albw_prog::CAP_TYPE_SLOT));
+        assert!(write_u32(&mut a_mem, slot_addr + crate::albw_prog::CAP_A as u32, 3));
+        assert!(write_u32(&mut a_mem, slot_addr + crate::albw_prog::CAP_B as u32, 0));
+        assert!(write_u32(&mut a_mem, slot_addr + crate::albw_prog::CAP_C as u32, 1));
+        assert!(write_u32(&mut a_mem, slot_addr + crate::albw_prog::CAP_COURSE as u32, 0));
+        assert!(write_u32(&mut a_mem, slot_addr + crate::albw_prog::CAP_STAGE as u32, 1));
+        assert!(write_u32(&mut a_mem, slot_addr + crate::albw_prog::CAP_CALLER_LR as u32, 0x0033_AD5C));
+        assert!(write_u32(&mut a_mem, a_prog_block + crate::albw_prog::PRG_CAP_HEAD as u32, 1));
+        a.progress_frame(&mut a_mem, &a_snap, a_heap, 160, t0 + Duration::from_millis(20));
+        assert_eq!(decode_prog_snap(&a).slots.get(&3).copied().unwrap_or(0), 0);
+
+        let wipe_snap_a = a.progress.build_snapshot(2).unwrap();
+        c.heard_with_snap(mac_a, make_snap_test_pkt(160, 1, Vec::new()), None, t0 + Duration::from_millis(30));
+        c.handle_snap_frame(
+            mac_a,
+            160,
+            SnapFrame::Chunk {
+                target_tag: 360,
+                epoch: 2,
+                chunk_idx: 0,
+                chunk_count: 1,
+                total_len: wipe_snap_a.len() as u32,
+                crc32: crate::albw_prog::crc32(&wipe_snap_a),
+                data: wipe_snap_a,
+            },
+            t0 + Duration::from_millis(30),
+        );
+        c.progress_frame(&mut c_mem, &c_snap, c_heap, 360, t0 + Duration::from_millis(30));
+        assert_eq!(decode_prog_snap(&c).slots.get(&3).copied().unwrap_or(0), 0);
+
+        c.heard_with_snap(mac_b, make_snap_test_pkt(260, 1, Vec::new()), None, t0 + Duration::from_millis(40));
+        c.handle_snap_frame(
+            mac_b,
+            260,
+            SnapFrame::Chunk {
+                target_tag: 360,
+                epoch: 3,
+                chunk_idx: 0,
+                chunk_count: 1,
+                total_len: stale_b_snap.len() as u32,
+                crc32: crate::albw_prog::crc32(&stale_b_snap),
+                data: stale_b_snap,
+            },
+            t0 + Duration::from_millis(40),
+        );
+        c.progress_frame(&mut c_mem, &c_snap, c_heap, 360, t0 + Duration::from_millis(40));
+        assert_eq!(decode_prog_snap(&c).slots.get(&3).copied().unwrap_or(0), 0);
+
+        let inv = c_player + 0x0800;
+        assert!(write_u32(&mut c_mem, c_player + 0x40C, inv));
+        assert!(write_u32(&mut c_mem, inv + 0x28 + 3 * 4, 1));
+        c.progress.attach(&mut c_mem, c_prog_block, false);
+        assert_eq!(decode_prog_snap(&c).slots.get(&3).copied().unwrap_or(0), 0);
+
+        let rerent_ev = ProgEvent { sender: 160, id: 2, change: ProgChange::Slot { slot: 3, level: 1, stamina_scroll: false } };
+        a.progress.apply(&rerent_ev, true);
+        let rerent_snap = a.progress.build_snapshot(3).unwrap();
+        c.handle_snap_frame(
+            mac_a,
+            160,
+            SnapFrame::Chunk {
+                target_tag: 360,
+                epoch: 3,
+                chunk_idx: 0,
+                chunk_count: 1,
+                total_len: rerent_snap.len() as u32,
+                crc32: crate::albw_prog::crc32(&rerent_snap),
+                data: rerent_snap,
+            },
+            t0 + Duration::from_millis(50),
+        );
+        c.progress_frame(&mut c_mem, &c_snap, c_heap, 360, t0 + Duration::from_millis(50));
+        assert_eq!(decode_prog_snap(&c).slots.get(&3).copied(), Some(1));
+    }
+
+    #[test]
+    fn prog_high_water_bounds_churn_with_lru_while_pinning_active_peers() {
+        use crate::albw_prog::{ProgChange, ProgEvent};
+
+        let mac_p: Mac = [0x02, 0x5A, 0x4B, 0, 0, 5];
+        let t0 = Instant::now();
+        let (mut c, mut c_mem, c_heap, _, _, c_snap) = setup_prog_coop_node(100, 0.0, 0.0, 12, 100.0);
+        c.heard_with_snap(mac_p, make_snap_test_pkt(500, 1, Vec::new()), None, t0);
+
+        c.record_high_water(100, 10);
+        c.record_high_water(500, 42);
+        for churn_tag in 1000..1160u32 {
+            c.record_high_water(churn_tag, 1);
+        }
+        assert!(c.prog_high_water.len() <= SNAP_HIGH_WATER_CAP);
+        assert_eq!(c.high_water_id(100), Some(10));
+        assert_eq!(c.high_water_id(500), Some(42));
+        assert!(c.high_water_id(1000).is_none());
+        assert_eq!(c.high_water_id(1159), Some(1));
+
+        let dup_ev = ProgEvent { sender: 500, id: 42, change: ProgChange::MaiamaiAdd { source: None } };
+        let new_ev = ProgEvent { sender: 500, id: 43, change: ProgChange::MaiamaiAdd { source: None } };
+        assert!(c.defer_progress(dup_ev));
+        assert!(c.defer_progress(new_ev));
+        c.progress_frame(&mut c_mem, &c_snap, c_heap, 100, t0);
+        assert_eq!(decode_prog_snap(&c).maiamai_total, 1);
+    }
+
+    #[test]
+    fn v18_rejects_old_versions_unbounded_batches_and_legacy_wallet_events() {
+        let mut p = pose_packet();
+        let decode = |pkt: &Packet| Packet::decode(&pkt.encode(), albw_native::TITLE_ID);
+        p.protocol = 17;
+        assert!(decode(&p).is_none());
+        p.protocol = PROTOCOL;
+        let msg = WalletMsg::Resync { epoch: 1, seq: 2, balance: 500, reason: ResyncReason::Initial };
+        p.wallet_msgs = vec![msg; WALLET_BATCH];
+        assert_eq!(decode(&p).unwrap().wallet_msgs, p.wallet_msgs);
+        p.wallet_msgs.push(msg);
+        assert!(decode(&p).is_none());
+        p.wallet_msgs = vec![WalletMsg::Resync { epoch: 1, seq: 2, balance: 10000, reason: ResyncReason::Initial }];
+        assert!(decode(&p).is_none());
+        p.wallet_msgs.clear();
+        p.world_events.push(WorldEvent { id: 1, course: 1, stage: 1, change: crate::albw_world::WorldChange::Wallet { delta: 10 } });
+        assert!(decode(&p).is_none());
+    }
+
+    #[test]
+    fn paused_lan_host_arbitrates_two_spends_and_keeps_balance_on_f8() {
+        use zakuro_core::room::Server;
+        let (server, host) = Server::host(0, "wallet", "", 3, "Host").unwrap();
+        let join = |name| Connection::join(&format!("127.0.0.1:{}", server.port()), name, "").unwrap();
+        let a = join("A");
+        let b = join("B");
+        let mut peers = [Coop::default(), Coop::default(), Coop::default()];
+        let rooms = [&host, &a, &b];
+        let snap = AlbwSnapshot { in_game: true, player_ptr: 0x0900_0000, rupees: 500, ..Default::default() };
+        for (c, r) in peers.iter_mut().zip(rooms) {
+            c.bind_wallet(r, &snap);
+        }
+        let pump = |peers: &mut [Coop; 3], done: fn(&[Coop; 3]) -> bool| {
+            let end = Instant::now() + Duration::from_secs(5);
+            while !done(peers) {
+                for (c, r) in peers.iter_mut().zip(rooms) {
+                    c.keepalive(Some(r), albw_native::TITLE_ID, Instant::now());
+                }
+                assert!(Instant::now() < end, "wallet did not settle");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        pump(&mut peers, |ps| ps.iter().all(|c| c.wallet_ready));
+        let mut requests = Vec::new();
+        for c in &mut peers[1..] {
+            let client = c.wallet_client.as_mut().unwrap();
+            assert_eq!(client.committed_balance, 500);
+            let request = client.record_gameplay_delta(-300, None, Instant::now()).unwrap();
+            requests.push(request);
+            c.wallet_paused_outbox.extend([request, request]);
+        }
+        pump(&mut peers, |ps| ps[1..].iter().all(|c| {
+            let client = c.wallet_client.as_ref().unwrap();
+            client.pending_local.is_empty() && client.target_ram_balance() == 200
+        }));
+        let ledger = &peers[0].wallet_host.as_ref().unwrap().ledger;
+        assert_eq!((ledger.seq, ledger.balance), (1, 200));
+        peers[0].after_savestate();
+        peers[1].wallet_paused_outbox.push_back(requests[0]);
+        pump(&mut peers, |ps| ps[1..].iter().all(|c| c.wallet_client.as_ref().unwrap().epoch == 2));
+        let ledger = &peers[0].wallet_host.as_ref().unwrap().ledger;
+        assert_eq!((ledger.epoch, ledger.balance), (2, 200));
+        assert!(peers[0].wallet_host.as_ref().unwrap().pending_host_ram_reconcile);
+    }
+
+    #[test]
+    fn wallet_reconciles_real_world_observations_without_echo_or_cheat_leak() {
+        let (mut memory, heap, _, _, player) = setup_efx_test_world();
+        let (block, reset) = ensure_world_block(&mut memory, heap).unwrap();
+        let mut c = Coop::default();
+        c.world.attach(&mut memory, block, reset);
+        let mut snap = AlbwSnapshot { in_game: true, player_ptr: player, rupees: 500, ..Default::default() };
+        let tick = |c: &mut Coop, mem: &mut Memory, snap: &AlbwSnapshot| {
+            let changes = c.world.frame(mem, snap, 22, &[]);
+            c.wallet_frame(mem, snap, &changes, Instant::now());
+        };
+        c.set_wallet_authority(AuthorityBinding::Host { self_mac: [1;6] });
+        c.wallet_host.as_mut().unwrap().ledger.balance = 500;
+        c.wallet_ready = true;
+        tick(&mut c, &mut memory, &snap);
+        snap.rupees = 625;
+        c.world.absorb_external_wallet_delta(100);
+        tick(&mut c, &mut memory, &snap);
+        let host = c.wallet_host.as_ref().unwrap();
+        assert_eq!((host.ledger.balance, host.local_cheat_offset), (525, 100));
+        assert!(matches!(c.wallet_paused_outbox.front(), Some(WalletMsg::Commit { applied_delta: 25, .. })));
+        snap.rupees = 325;
+        tick(&mut c, &mut memory, &snap);
+        assert_eq!(c.wallet_host.as_ref().unwrap().ledger.balance, 225);
+        c.after_savestate();
+        assert_eq!(c.wallet_host.as_mut().unwrap().plan_host_ram_reconcile(500), -275);
+        let reply = c.wallet_host.as_mut().unwrap().on_local_host_wallet_delta(-5, None);
+        assert!(matches!(reply, Some(WalletMsg::Commit { req_sender_tag, .. }) if req_sender_tag == c.sender_tag));
+    }
+
+    #[test]
+    fn coop_wallet_authority_hooks_arbitrate_paused_and_isolate_savestate() {
+        use crate::albw_world::wallet::{AuthorityBinding, RejectReason, ResyncReason, TxEnvelope, TxPayload, WalletError, WalletMsg, WalletTx};
+
+        let host_mac: Mac = [0x02, 0x41, 0x4C, 0, 0, 1];
+        let mac_b: Mac = [0x02, 0x41, 0x4C, 0, 0, 2];
+        let mac_c: Mac = [0x02, 0x41, 0x4C, 0, 0, 3];
+        let mut host_coop = Coop::default();
+        assert_eq!(host_coop.wallet_binding, AuthorityBinding::None);
+        assert!(host_coop.on_host_savestate_loaded().is_none());
+
+        host_coop.set_wallet_authority(AuthorityBinding::Host { self_mac: host_mac });
+        host_coop.wallet_host.as_mut().unwrap().ledger.balance = 500;
+        let spend_b = WalletMsg::Request(TxEnvelope { tx_id: 1, sender_tag: 200, epoch: 1, payload: TxPayload::Wallet(WalletTx::Spend { amount: 300 }) });
+        let spend_c = WalletMsg::Request(TxEnvelope { tx_id: 1, sender_tag: 300, epoch: 1, payload: TxPayload::Wallet(WalletTx::Spend { amount: 300 }) });
+        host_coop.wallet_paused_inbox.push_back((mac_b, spend_b));
+        host_coop.wallet_paused_inbox.push_back((mac_c, spend_c));
+        let replies = host_coop.arbitrate_wallet_paused();
+        assert_eq!(replies.len(), 2);
+        assert!(matches!(replies[0], WalletMsg::Commit { req_mac, balance: 200, .. } if req_mac == mac_b));
+        assert!(matches!(replies[1], WalletMsg::Reject { req_mac, reason: RejectReason::InsufficientFunds { available: 200 }, balance: 200, .. } if req_mac == mac_c));
+
+        let resync = host_coop.on_host_savestate_loaded().expect("host resync");
+        assert!(matches!(resync, WalletMsg::Resync { epoch: 2, balance: 200, reason: ResyncReason::HostSavestate, .. }));
+        assert_eq!(host_coop.wallet_paused_outbox.len(), 1);
+
+        let mut client_coop = Coop::default();
+        client_coop.set_wallet_authority(AuthorityBinding::Client { self_mac: mac_b, host_mac });
+        let spoof = client_coop.wallet_client.as_mut().unwrap().on_authoritative_msg(mac_c, resync.clone());
+        assert!(matches!(spoof, Err(WalletError::SpoofedAuthority { expected: Some(h), got }) if h == host_mac && got == mac_c));
+        let accepted = client_coop.wallet_client.as_mut().unwrap().on_authoritative_msg(host_mac, resync).unwrap();
+        assert_eq!(accepted.op_wallet_delta, 200);
+        assert_eq!(client_coop.wallet_client.as_ref().unwrap().committed_balance, 200);
+        assert_eq!(client_coop.wallet_client.as_ref().unwrap().epoch, 2);
+
+        host_coop.forget();
+        assert_eq!(host_coop.wallet_binding, AuthorityBinding::None);
+        assert!(host_coop.wallet_host.is_none());
+        assert!(host_coop.wallet_paused_outbox.is_empty());
+    }
+
+    #[test]
+    fn protocol_is_20_and_adventure_frames_are_ignored_by_packet_decoder() {
+        assert_eq!(PROTOCOL, 20);
+        assert!(is_adventure_frame(b"ADV1hello"));
+        assert!(!is_adventure_frame(b"FX1"));
+        assert!(Packet::decode_with_snap(b"ADV1\x01\x02\x03", albw_native::TITLE_ID).is_none());
+    }
+
+    #[test]
+    fn title_screen_keeps_remote_slot_disabled_even_when_peer_is_in_hyrule() {
+        let mut memory = Memory::new(false, 64 * 1024 * 1024);
+        let block = memory.phys.allocate(MemoryRegion::Base, 0x2000).unwrap();
+        memory.map(0x007A_F000, block.addr, 0x2000, Permission::RW, MemoryState::Private);
+        assert!(write_u32(&mut memory, slot_at(0) + SLOT_ENABLED, 1));
+        assert!(!AlbwSnapshot::read(&mut memory).in_game);
+
+        let server = zakuro_core::room::Server::start(0, "title-guard", "", 4).unwrap();
+        let conn = Connection::join(&format!("127.0.0.1:{}", server.port()), "guest", "").unwrap();
+        let peer_mac: Mac = [2, 0x5A, 0x4B, 0, 0, 1];
+        let mut pkt = pose_packet();
+        if let Some(p) = pkt.pose.as_mut() {
+            p.course = 0;
+            p.stage = 17;
+        }
+        let now = Instant::now();
+        let mut coop = Coop::default();
+        for tick in 0..4u32 {
+            pkt.sequence = 7 + tick;
+            pkt.frame = 100 + tick;
+            coop.frame_with_packets(
+                &mut memory,
+                0x1400_0000,
+                &conn,
+                vec![(peer_mac, pkt.encode())],
+                LinkColour::Green,
+                false,
+                true,
+                albw_native::TITLE_ID,
+                now + Duration::from_millis(u64::from(tick) * 16),
+            );
+        }
+        assert_eq!(coop.slots[0], Some(peer_mac));
+        assert!(coop.peers.get(&peer_mac).and_then(|p| p.pose_now()).is_some());
+        assert_eq!(read_u32(&mut memory, slot_at(0) + SLOT_ENABLED), Some(0));
     }
 }

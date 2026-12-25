@@ -14,7 +14,7 @@ use egui::{
 
 pub const APP_NAME: &str = "ALBW";
 pub const APP_TAGLINE: &str = "Native PC Port";
-pub const APP_VERSION: &str = "0.2.5";
+pub const APP_VERSION: &str = "0.3.0";
 
 const fn premultiply(c: u8, a: u8) -> u8 {
     ((c as u16 * a as u16 + 127) / 255) as u8

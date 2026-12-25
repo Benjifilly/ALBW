@@ -49,13 +49,21 @@ Keep the `overrides/` directory beside the executable. After the first compilati
 
 ## Play together
 
-| Host | Guest |
-| --- | --- |
-| Open **Multiplayer → Host a room**. Pick a name and choose **Open room**. | Open **Multiplayer** and select **Join** on the room in the list. |
-| Share **This network** for a LAN session or **This computer** for two windows on one PC. | If discovery misses the room, paste the host’s address into **Join by address**. |
-| Start the game and enter a shared area. | Start the same game version and meet the host in that area. |
+### Start a shared adventure
 
-Use the same ALBW revision on all PCs. The default room port is `24873`. For a quick local check, open **ALBW.exe** twice and connect the second window to `127.0.0.1:24873`.
+**Update everyone to v0.3.0 before joining.** Earlier clients cannot join these rooms. The public Windows package supports solo play and LAN. The [Internet module](docs/ONLINE.md) is in private testing.
+
+1. **Host** — Open **Multiplayer → Adventure → Choose…**. Create a new adventure, resume one, or import a copy of a personal save. Pick **Host a room** and then **Open room**.
+2. **Guests** — Select **Join** on the same local network. If the room is missing, use **Join by address** with the host’s LAN address. Wait for the shared save to finish syncing.
+3. **Everyone** — Enter the same save slot and meet in the same area. To try two windows on one PC, join `127.0.0.1:24873` with the default port.
+
+The host shares a copy of the adventure with everyone in the room. Only invite people you trust. Keep the LAN port on your local network.
+
+| Shared by the group | Individual to each player |
+| --- | --- |
+| The host’s adventure, rupees, Ravio tools, Maiamai donations and dungeon keys | Current health, stamina, position, outfit, dyes, settings and controls |
+
+**Save at a weathervane as the host.** Guests receive completed saves in the background. After the host leaves, **Continue in solo** creates an independent copy of the last save the guest received. Progress made since that save can be lost. Each solo copy has separate quicksave slots. [How saving and recovery work (FR)](docs/SHARED_SAVES.md)
 
 ### Revive a companion
 
@@ -78,14 +86,14 @@ Nearby companions have a plain, outlined name. A portrait and arrow point toward
 | <kbd>F1</kbd> or <kbd>Esc</kbd> | Open the in-game menu |
 | <kbd>F3</kbd> | Inspect co-op status |
 | <kbd>F4</kbd> | Open ALBW Essentials |
-| <kbd>F5</kbd> / <kbd>F8</kbd> | Save / load a local state |
+| <kbd>F5</kbd> / <kbd>F8</kbd> | Save / load a state in solo play only |
 | <kbd>F9</kbd> / <kbd>F10</kbd> | Cycle layout / switch screen |
 | <kbd>F11</kbd> | Toggle fullscreen |
 
 ## What to expect
 
-- The client supports up to three visible players, including you. Each player has their own local save.
-- Room state, progression and enemy synchronisation are experimental. A cutscene, area transition or state load can leave players out of sync. Keep a backup and test on a separate save.
+- The client supports up to three visible players, including you. Co-op adventures live in `user/coop/`, separate from personal saves.
+- Story events and cutscenes can still differ between players. Regroup after area transitions and keep a backup of your saves.
 - Co-op hooks target the EUR release. Other regions and operating systems are outside the tested configuration.
 
 See [setup and recovery](docs/SETUP.md) for updates, save locations and connection checks. For development, start with the [architecture guide](docs/ARCHITECTURE.md) and [test instructions](CONTRIBUTING.md).

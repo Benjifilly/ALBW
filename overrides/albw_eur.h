@@ -17,7 +17,7 @@
 #define ALBW_SCRATCH_WARP_SCENE    0x007AFD2Cu
 #define COOP_SOUND_SCRATCH         0x007AFF90u /* 8 bytes: { ALBW_SOUND_VTABLE, cstr_addr } */
 
-#define ALBW_HOOK_VERSION 18u
+#define ALBW_HOOK_VERSION 19u
 
 /* The co-op mailbox, in the padding after the game's data (data and BSS end
    at 0x007AFA44, the mapping at 0x007B0000), which FRESC fills with the
@@ -50,6 +50,11 @@
 #define COOP_HELD_HEAP_BLOCK (COOP_BASE + 0x18u)
 #define COOP_HELD_HEAP       (COOP_BASE + 0x1Cu)
 #define COOP_HELD_HEAP_SIZE  0x00080000u
+
+/* After the 8-byte sound scratch. Only the second remote body uses this. */
+#define COOP_SECOND_BODY_BLOCK 0x007AFF98u
+#define COOP_SECOND_BODY_HEAP  0x007AFF9Cu
+#define COOP_SECOND_BODY_SIZE  0x00020000u
 
 /* What the others hold, sword then shield, after the warp's scratch. */
 #define COOP_HELD_BASE      0x007AFD40u
@@ -105,8 +110,16 @@
 #define WLD_DEATH_HB          0x0050u /* an enemy dies now, its drops stay its own */
 #define WLD_WALLET_APPLIED    0x0058u /* u32: the rupees the others' commands moved, for FRESC to tell apart */
 #define WLD_GIVING            0x005Cu /* an item given on the others' word, not to be told back */
+#define WLD_WALLET_IN_FLIGHT  0x0060u /* u32: 1 while OP_WALLET runs ALBW_FN_WALLET_ADD */
+#define WLD_WALLET_PLAYER     0x0064u /* u32: player ptr captured before ALBW_FN_WALLET_ADD */
+#define WLD_WALLET_BEFORE     0x0068u /* u32: wallet u16 before ALBW_FN_WALLET_ADD */
+#define WLD_WALLET_DELTA      0x006Cu /* u32: signed delta passed to ALBW_FN_WALLET_ADD */
+#define WLD_CMD_ACTIVE        0x0070u /* u32: seq currently inside world_run(), or 0 */
 #define WLD_CMD_WRITTEN       0x0080u /* last command Rust wrote */
 #define WLD_CMD_DONE          0x0084u /* last command done */
+#define WLD_CMD_NOT_NOW       0x0088u /* u32: count of result == 2 */
+#define WLD_CMD_REFUSED       0x008Cu /* u32: count of result == 3 */
+#define WLD_CMD_INTERRUPTED   0x0090u /* u32: count of result == 4 (ctx->exit) */
 #define WLD_CMD_BASE          0x0100u /* 16 x 0x80 */
 #define WLD_CMD_CAP           16u
 #define WLD_CMD_SIZE          0x80u
@@ -617,7 +630,7 @@ void albw_wall_local_colour(Context *ctx);
 #define PRG_REPLAYING_HB       0x0010u /* heartbeat + 1 while a command runs */
 #define PRG_GIVING_HB          0x0014u /* the same around an item given */
 #define PRG_HOOK_HB            0x0018u
-#define PRG_COUNTERS           0x0020u /* u32[9], P_* */
+#define PRG_COUNTERS           0x0020u /* u32[10], P_* */
 #define PRG_CAP_HEAD           0x0080u
 #define PRG_CMD_WRITTEN        0x0088u
 #define PRG_CMD_DONE           0x008Cu
@@ -631,13 +644,19 @@ void albw_wall_local_colour(Context *ctx);
 #define PRG_SET_AGAIN_HB       0x00ACu
 #define PRG_SET_AGAIN_LR       0x00B0u
 #define PRG_LAST_FLAG_LR       0x00B4u
+#define PRG_SUPPRESS_RECLAIM   0x00B8u /* u32: 1 suppresses LR_RAVIO_RECLAIM setItem */
+#define PRG_CMD_ACTIVE_SEQ     0x00BCu /* u32: seq currently inside prog_run(), or 0 */
+#define PRG_RESOURCES          0x00C0u /* hosted resource ledger active */
+#define PRG_SHOP_GRANT         0x00C4u /* next ObjGetItem for a paid shop article */
+#define PRG_SHOP_HB            0x00C8u
 #define PRG_CAP_BASE           0x0100u /* 256 x 0x20 */
 #define PRG_CAP_CAP            256u
 #define PRG_CAP_SIZE           0x20u
 #define PRG_CMD_BASE           0x2100u /* 128 x 0x40 */
 #define PRG_CMD_CAP            128u
 #define PRG_CMD_SIZE           0x40u
-_Static_assert(PRG_LAST_FLAG_LR + 4u <= PRG_CAP_BASE, "progression heads over the capture ring");
+_Static_assert(PRG_COUNTERS + 10u * 4u <= PRG_CAP_HEAD, "progression counters over heads");
+_Static_assert(PRG_CMD_ACTIVE_SEQ + 4u <= PRG_RESOURCES && PRG_SHOP_HB + 4u <= PRG_CAP_BASE, "progression heads over the capture ring");
 _Static_assert(PRG_CAP_BASE + PRG_CAP_CAP * PRG_CAP_SIZE <= PRG_CMD_BASE, "capture ring over the commands");
 _Static_assert(PRG_CMD_BASE + PRG_CMD_CAP * PRG_CMD_SIZE <= 0x4100u, "commands past the progression's wipe");
 _Static_assert(COOP_WALL_BLOCK + 8u <= COOP_PROG_BLOCK && COOP_PROG_BLOCK + 4u <= 0x007B0000u, "progression's mailbox word");
@@ -841,6 +860,8 @@ _Static_assert(ITM_ROWS_BASE + ITM_ROW_CAP * ITM_ROW_SIZE <= ITM_WIPE, "item row
 _Static_assert(ITM_WIPE <= ITM_HEAP_OFF && ITM_HEAP_OFF < ITM_SIZE, "item heap bounds");
 _Static_assert(WLD_PEER_BASE + WLD_PEER_CAP * WLD_PEER_STRIDE <= WLD_BLOCKS, "world peers over blocks");
 _Static_assert(WLD_BLOCK_BASE + WLD_BLOCK_CAP * WLD_BLOCK_STRIDE <= WLD_LIFE_GUARD, "world blocks over guard");
+_Static_assert(WLD_CMD_ACTIVE + 4u <= WLD_CMD_WRITTEN, "world active cmd over cmd heads");
+_Static_assert(WLD_CMD_INTERRUPTED + 4u <= WLD_CMD_BASE, "world cmd counters over commands");
 _Static_assert(WLD_LIFE_GUARD + 0x40u <= WLD_WIPE && WLD_WIPE <= WLD_SIZE, "world wipe bounds");
 
 void albw_item_frame(Context *ctx, uint32_t player, uint32_t ret);

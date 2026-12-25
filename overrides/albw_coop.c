@@ -131,9 +131,8 @@ static int coop_is_player_item_kind(uint32_t kind) {
     }
 }
 
-/* clears any renderer node pointing at target_model (or inside our held-item
-   linear block when target_model == 0) before freeing the held heap */
-static void coop_held_scrub_renderer(Context *ctx, uint32_t target_model) {
+/* Clear nodes in [first, end) before reusing a private model heap. */
+static void coop_scrub_range(Context *ctx, uint32_t first, uint32_t end) {
     uint32_t renderer = mem_read32(ctx, ALBW_PTR_RENDERER);
     if (!coop_heap(renderer)) {
         return;
@@ -144,8 +143,6 @@ static void coop_held_scrub_renderer(Context *ctx, uint32_t target_model) {
     if (used > cap || cap > 4096u || !coop_heap(arr)) {
         return;
     }
-    uint32_t block = mem_read32(ctx, COOP_HELD_HEAP_BLOCK);
-    int have_block = coop_heap(block) && mem_read32(ctx, block) == 0x53455246u && mem_read32(ctx, block + 4u) == 0x444C4843u;
     for (uint32_t i = 0; i < used; i++) {
         uint32_t node = mem_read32(ctx, arr + i * 4u);
         if (!coop_heap(node)) {
@@ -155,8 +152,7 @@ static void coop_held_scrub_renderer(Context *ctx, uint32_t target_model) {
         if (!m) {
             continue;
         }
-        int hit = target_model ? (m == target_model) : (have_block && m >= block + 0x100u && m < block + COOP_HELD_HEAP_SIZE);
-        if (hit) {
+        if (m >= first && m < end) {
             mem_write32(ctx, node, 0u);
             mem_write8(ctx, node + 4u, 1u);
         }
@@ -166,7 +162,7 @@ static void coop_held_scrub_renderer(Context *ctx, uint32_t target_model) {
 /* the same for any model of ours, the paintings' (albw_wall.c) */
 void coop_scrub_renderer(Context *ctx, uint32_t model) {
     if (model) {
-        coop_held_scrub_renderer(ctx, model);
+        coop_scrub_range(ctx, model, model + 1u);
     }
 }
 
@@ -232,7 +228,7 @@ static void coop_held_destroy_one(Context *ctx, uint32_t slot, uint32_t kind, ui
         if (ctx->exit) {
             return;
         }
-        coop_held_scrub_renderer(ctx, model);
+        coop_scrub_range(ctx, model, model + 1u);
     }
     mem_write32(ctx, held + HELD_MODEL, 0u);
     mem_write32(ctx, coop_held_shown_addr(slot, kind), 0u);
@@ -322,7 +318,10 @@ static void coop_held_heap_reset(Context *ctx, uint32_t ret) {
             }
         }
     }
-    coop_held_scrub_renderer(ctx, 0u);
+    uint32_t block = mem_read32(ctx, COOP_HELD_HEAP_BLOCK);
+    if (coop_heap(block) && mem_read32(ctx, block) == 0x53455246u && mem_read32(ctx, block + 4u) == 0x444C4843u) {
+        coop_scrub_range(ctx, block + 0x100u, block + COOP_HELD_HEAP_SIZE);
+    }
     coop_heap_clear_and_free(
         ctx, mem_read32(ctx, COOP_HELD_HEAP_BLOCK), COOP_HELD_HEAP_SIZE, 0x100u,
         mem_read32(ctx, COOP_HELD_HEAP), ret
@@ -745,7 +744,37 @@ static void coop_slot(Context *ctx, uint32_t slot, uint32_t player, uint32_t bod
         if (ctx->exit) {
             return;
         }
-        coop_build(ctx, slot, player, body, ret);
+        /* The EUR player's 0x24000-byte scene heap fits one extra body.
+           G3D dereferences a failed allocation inside BODY_NEW, before the
+           caller can check its result. Never fall back to that heap here. */
+        if (index == 1u) {
+            uint32_t heap = coop_heap_init(ctx, COOP_SECOND_BODY_BLOCK, COOP_SECOND_BODY_SIZE,
+                0x100u, 0x53455246u, 0x59444243u, COOP_SECOND_BODY_HEAP, ret);
+            if (!heap || ctx->exit) {
+                mem_write32(ctx, slot + SLOT_STATUS, 3u);
+                return;
+            }
+            uint32_t block = mem_read32(ctx, COOP_SECOND_BODY_BLOCK);
+            coop_scrub_range(ctx, block + 0x100u, block + COOP_SECOND_BODY_SIZE);
+            coop_heap_clear_and_free(ctx, block, COOP_SECOND_BODY_SIZE, 0x100u, heap, ret);
+            if (ctx->exit) {
+                return;
+            }
+            uint32_t heaps = mem_read32(ctx, ALBW_PTR_HEAPS);
+            ctx->r[0] = heaps;
+            ctx->r[1] = heap;
+            GUEST(ALBW_FN_SET_HEAP);
+            uint32_t previous = ctx->r[0];
+            coop_build(ctx, slot, player, body, ret);
+            if (ctx->exit) {
+                return;
+            }
+            ctx->r[0] = heaps;
+            ctx->r[1] = previous;
+            GUEST(ALBW_FN_SET_HEAP);
+        } else {
+            coop_build(ctx, slot, player, body, ret);
+        }
         if (ctx->exit) {
             return;
         }

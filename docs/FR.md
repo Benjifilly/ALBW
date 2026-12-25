@@ -41,7 +41,15 @@ Depuis la [version 0.2.5](../CHANGELOG.md), le client suit la langue du système
 
 ## Jouer à plusieurs
 
-L’hôte ouvre **Multijoueur → Créer un salon → Ouvrir le salon**. Les invités choisissent **Rejoindre** dans la liste. Si le salon reste invisible, l’hôte copie l’adresse **Réseau local** et les invités la collent dans **Rejoindre par adresse**. Lancez le jeu avec la même version du client, puis retrouvez-vous dans la même zone.
+**Passez tous à la v0.3.0 avant de rejoindre le salon.** Les versions antérieures sont incompatibles. Le ZIP public permet de jouer en solo et en réseau local. Le [module Internet](ONLINE.md) reste en test privé.
+
+1. L’hôte ouvre **Multijoueur → Aventure → Choisir…**. Il peut créer une aventure, reprendre celle du groupe ou importer une copie de sa sauvegarde personnelle. Il choisit ensuite **Créer un salon → Ouvrir le salon**.
+2. Les invités du même réseau choisissent **Rejoindre**. Si le salon reste invisible, l’hôte copie l’adresse **Réseau local** et les invités la collent dans **Rejoindre par adresse**. Attendez la fin de la synchronisation, puis ouvrez le même emplacement.
+3. L’hôte sauvegarde à la girouette. Les invités reçoivent la nouvelle sauvegarde en arrière-plan. Après le départ de l’hôte, **Continuer en solo** crée une copie indépendante à partir de la dernière sauvegarde entièrement reçue. Les changements plus récents peuvent être perdus.
+
+Le groupe partage les rubis, les outils de Ravio, les dons de Maiamai et les clés de donjon. Les cœurs actuels, l’endurance, la position, les tenues et les commandes restent individuels. Certains événements de l’histoire peuvent encore différer entre joueurs.
+
+Les aventures sont rangées dans `user/coop/`. Les états rapides **F5 / F8** restent disponibles en solo, avec des emplacements distincts pour chaque copie. Consulte le [guide des sauvegardes et de la récupération](SHARED_SAVES.md). Partage ton aventure uniquement avec des personnes de confiance et garde le port du salon sur le réseau local.
 
 Pour essayer seul, ouvre **ALBW.exe** deux fois. Crée un salon dans la première fenêtre et rejoins `127.0.0.1:24873` dans la seconde si tu as gardé le port par défaut.
 

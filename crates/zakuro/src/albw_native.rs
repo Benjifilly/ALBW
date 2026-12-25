@@ -529,11 +529,21 @@ impl AlbwEnhancements {
         if !snap.in_game {
             return false;
         }
-        write_u16(memory, snap.player_ptr + OFF_PLAYER_RUPEES, rupees.min(MAX_RUPEES))
+        let before = read_u16(memory, snap.player_ptr + OFF_PLAYER_RUPEES).unwrap_or(snap.rupees).min(MAX_RUPEES);
+        let target = rupees.min(MAX_RUPEES);
+        if !write_u16(memory, snap.player_ptr + OFF_PLAYER_RUPEES, target) {
+            return false;
+        }
+        crate::albw_world::note_external_wallet_delta(snap.player_ptr, target as i32 - before as i32);
+        true
     }
 
     pub fn add_rupees(&self, memory: &mut Memory, snap: &AlbwSnapshot, delta: u16) -> bool {
-        self.set_rupees(memory, snap, snap.rupees.saturating_add(delta))
+        if !snap.in_game {
+            return false;
+        }
+        let before = read_u16(memory, snap.player_ptr + OFF_PLAYER_RUPEES).unwrap_or(snap.rupees).min(MAX_RUPEES);
+        self.set_rupees(memory, snap, before.saturating_add(delta))
     }
 
     pub fn save_anchor(&mut self, slot: usize, snap: &AlbwSnapshot) -> bool {
@@ -796,6 +806,7 @@ mod tests {
         assert!(tools.warp_to_anchor(&mut memory, 0, &moved));
         assert_eq!(read_f32(&mut memory, player_ptr + OFF_ACTOR_POS_X), Some(12.5));
         assert!(tools.warp.is_none(), "in the same room it lands at once");
+        crate::albw_world::clear_external_wallet_delta(player_ptr);
     }
 
     #[test]
@@ -918,5 +929,48 @@ mod tests {
         assert!(again.auto_heal);
         assert_eq!(again.speed_mult, 1.5);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rupee_cheats_track_live_clamped_external_deltas_without_leaking_to_world() {
+        use crate::albw_world::{clear_external_wallet_delta, World, WorldChange};
+
+        let (mut memory, _, _) = test_memory();
+        let player_block = memory.phys.allocate(MemoryRegion::Base, 0x1000).unwrap();
+        let player_ptr = 0x0892_0000;
+        memory.map(player_ptr, player_block.addr, 0x1000, Permission::RW, MemoryState::Private);
+        let world_block_phys = memory.phys.allocate(MemoryRegion::Base, 0x1_0000).unwrap();
+        let world_block = 0x0893_0000;
+        memory.map(world_block, world_block_phys.addr, 0x1_0000, Permission::RW, MemoryState::Private);
+
+        assert!(write_u32(&mut memory, HEAP + 0x1000 + OFF_PLAYER_FROM_SINGLETON, player_ptr));
+        assert!(write_u32(&mut memory, player_ptr + OFF_PLAYER_ACTION, HEAP + 0x6000));
+        assert!(write_u16(&mut memory, player_ptr + OFF_PLAYER_RUPEES, 9850));
+        assert!(write_u8(&mut memory, player_ptr + OFF_PLAYER_HEALTH, 8));
+        assert!(write_u8(&mut memory, player_ptr + OFF_PLAYER_MAX_HEALTH, 20));
+        assert!(write_u32(&mut memory, SCRATCH_HEARTBEAT, 10));
+
+        let mut world = World::default();
+        world.attach(&mut memory, world_block, true);
+        let stale = AlbwSnapshot::read(&mut memory);
+        assert_eq!((stale.player_ptr, stale.rupees), (player_ptr, 9850));
+        assert!(world.frame(&mut memory, &stale, 1, &[]).is_empty());
+
+        let tools = AlbwEnhancements::default();
+        assert!(tools.add_rupees(&mut memory, &stale, 100));
+        assert!(tools.add_rupees(&mut memory, &stale, 100));
+        assert_eq!(read_u16(&mut memory, player_ptr + OFF_PLAYER_RUPEES), Some(MAX_RUPEES));
+
+        assert!(write_u32(&mut memory, SCRATCH_HEARTBEAT, 11));
+        let after_add = AlbwSnapshot::read(&mut memory);
+        assert!(world.frame(&mut memory, &after_add, 1, &[]).is_empty());
+
+        assert!(tools.set_rupees(&mut memory, &stale, 500));
+        assert_eq!(read_u16(&mut memory, player_ptr + OFF_PLAYER_RUPEES), Some(500));
+        assert!(write_u16(&mut memory, player_ptr + OFF_PLAYER_RUPEES, 505));
+        assert!(write_u32(&mut memory, SCRATCH_HEARTBEAT, 12));
+        let after_set = AlbwSnapshot::read(&mut memory);
+        assert_eq!(world.frame(&mut memory, &after_set, 1, &[]), vec![WorldChange::Wallet { delta: 5 }]);
+        clear_external_wallet_delta(player_ptr);
     }
 }

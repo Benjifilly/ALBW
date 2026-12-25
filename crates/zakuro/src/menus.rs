@@ -51,6 +51,9 @@ pub enum Action {
     LoadState,
     /// Open a room and join it, join another's, or leave the one joined.
     HostRoom,
+    InternetHost,
+    InternetJoin,
+    InternetDecide(u8, bool),
     JoinRoom,
     LeaveRoom,
     /// Send Link next to this member's, in co-op.
@@ -91,6 +94,19 @@ pub enum Action {
     ImportConfig,
     ImportAzaharSave,
     OpenSaveFolder,
+    SelectAdventure(Option<String>),
+    CreateAdventure(String),
+    ImportAdventureSlot { name: String, slot: Option<u8> },
+    RenameAdventure { id: String, name: String },
+    DuplicateAdventure { id: String, name: String },
+    DeleteAdventure(String),
+    DeleteSoloExport(String),
+    ContinueAdventureSolo,
+    PlaySoloExport(String),
+    ReturnToPersonalSave,
+    RetryAdventureSync,
+    CancelAdventureSync,
+    OpenAdventureFolder,
     /// Read the running game's texture packs again, their order or which draw having changed.
     ApplyTexturePacks,
     /// Copy a texture pack the player picks into the textures folder of the game with this id.
@@ -265,11 +281,52 @@ fn paint_boss_banner(ctx: &egui::Context, banner: &BossBanner, top: f32, actions
 }
 
 /// Something in the menu over a game that asks before it happens.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Confirm {
     Reset,
     Title,
     Quit,
+    DeleteAdventure { id: String, name: String },
+    DeleteSoloExport { id: String, name: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdventureEntryView {
+    pub id: String,
+    pub name: String,
+    pub updated: String,
+    pub empty: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum AdventureSyncKind {
+    #[default]
+    Idle,
+    WaitingHost,
+    Downloading {
+        fraction: f32,
+        received_bytes: u64,
+        total_bytes: u64,
+    },
+    Verifying,
+    Synced,
+    Failed(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct AdventureSyncView {
+    pub adventure_name: String,
+    pub kind: AdventureSyncKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct AdventureLobbyView {
+    pub adventures: Vec<AdventureEntryView>,
+    pub solo_exports: Vec<AdventureEntryView>,
+    pub selected_id: Option<String>,
+    pub active_solo_name: Option<String>,
+    pub can_continue_solo: Option<String>,
+    pub personal_slots: [bool; 3],
 }
 
 /// The row pointed at in the settings, explained beside them.
@@ -294,7 +351,7 @@ pub struct Menus {
     pub game_running: bool,
     pub in_multiplayer: bool,
     /// How fast the speed-up runs the game, and the key it is on, to show.
-    pub speed_name: &'static str,
+    pub speed_up: SpeedUp,
     pub speed_key: String,
     cheat_name: String,
     cheat_code: String,
@@ -319,10 +376,20 @@ pub struct Menus {
     pub slot: u8,
     /// The multiplayer window, and the password typed in it.
     pub multiplayer_open: bool,
+    pub adventure_modal_open: bool,
+    pub adventure_view: AdventureLobbyView,
+    pub adventure_sync: Option<AdventureSyncView>,
+    adventure_new_name: String,
+    adventure_renaming: Option<(String, String)>,
+    adventure_importing: bool,
     pub coop_debug_open: bool,
     /// The rooms found on this computer and its network, for joining one.
     pub nearby: Vec<NearbyRoom>,
     pub room_password: String,
+    pub internet_tab: bool,
+    pub internet_code: String,
+    pub internet: Option<zakuro_core::room::online::View>,
+    code_pad: bool,
     /// The icons of the games offered for Download Play.
     dlp_icons: HashMap<u64, egui::TextureHandle>,
     /// A report on the game, to copy from the message it goes with, and from no other.
@@ -361,7 +428,7 @@ impl Default for Menus {
             cheats_open: false,
             game_running: false,
             in_multiplayer: false,
-            speed_name: "2x",
+            speed_up: SpeedUp::default(),
             speed_key: "Tab".to_owned(),
             cheat_name: String::new(),
             cheat_code: String::new(),
@@ -376,9 +443,19 @@ impl Default for Menus {
             menu_hint_until: None,
             slot: 1,
             multiplayer_open: false,
+            adventure_modal_open: false,
+            adventure_view: AdventureLobbyView::default(),
+            adventure_sync: None,
+            adventure_new_name: String::new(),
+            adventure_renaming: None,
+            adventure_importing: false,
             coop_debug_open: false,
             nearby: Vec::new(),
             room_password: String::new(),
+            internet_tab: false,
+            internet_code: String::new(),
+            internet: None,
+            code_pad: false,
             dlp_icons: HashMap::new(),
             report: None,
             typing: None,
@@ -408,6 +485,7 @@ impl Default for Menus {
 
 /// The room the player is in, as the multiplayer window shows it.
 pub struct RoomView {
+    pub internet: bool,
     pub name: String,
     /// Where the others reach the room this program holds open, with what
     /// each address is for.
@@ -421,6 +499,13 @@ pub struct RoomView {
     pub download_play: Option<DlpView>,
     /// What keeps the others' Links from showing, when something does.
     pub coop_note: Option<String>,
+    pub adventure: Option<AdventureSyncView>,
+}
+
+impl RoomView {
+    fn hosting(&self) -> bool {
+        self.port.is_some() || self.members.iter().any(|m| m.you && m.host)
+    }
 }
 
 /// A room found on this computer or its network.
@@ -647,7 +732,7 @@ fn held_status_label(status: u16) -> &'static str {
 impl Menus {
     /// Whether something is open that stops the game while it is.
     pub fn over_game(&self) -> bool {
-        self.menu_open || self.settings_open || self.mods_open || self.albw_essentials_open || self.game_settings.is_some()
+        self.menu_open || self.settings_open || self.mods_open || self.albw_essentials_open || self.game_settings.is_some() || self.adventure_modal_open
     }
 
     /// Shows the hint saying how to open the menu over the game for a few seconds.
@@ -662,11 +747,20 @@ impl Menus {
         self.mods_open = false;
         self.albw_essentials_open = false;
         self.multiplayer_open = false;
+        self.adventure_modal_open = false;
+        self.adventure_renaming = None;
+        self.adventure_importing = false;
         self.cheats_open = false;
         self.game_settings = None;
     }
 
     pub(crate) fn back_in_menu(&mut self) {
+        if self.adventure_modal_open {
+            self.adventure_modal_open = false;
+            self.adventure_renaming = None;
+            self.adventure_importing = false;
+            return;
+        }
         let back_to_room = self.settings_open && self.return_to_multiplayer;
         self.close_ingame_submodals();
         self.multiplayer_open = back_to_room;
@@ -678,6 +772,7 @@ impl Menus {
             || self.compiler_offer.is_some()
             || self.cheats_open
             || self.multiplayer_open
+            || self.adventure_modal_open
     }
 
     pub fn title_modal_open(&self) -> bool {
@@ -685,21 +780,27 @@ impl Menus {
             || self.mods_open
             || self.library_drawer_open
             || self.multiplayer_open
+            || self.adventure_modal_open
             || self.cheats_open
             || self.game_settings.is_some()
+            || self.confirm.is_some()
             || self.message.is_some()
             || self.compiler_offer.is_some()
     }
 
     /// Closes the window on top of the title screen, for Escape.
     fn close_top_title_modal(&mut self) {
-        if self.message.is_some() || self.compiler_offer.is_some() || self.rebinding.is_some() || self.rebinding_pad.is_some() {
+        if self.confirm.is_some() || self.message.is_some() || self.compiler_offer.is_some() || self.rebinding.is_some() || self.rebinding_pad.is_some() {
             return;
         }
         if self.game_settings.is_some() {
             self.game_settings = None;
         } else if self.coop_debug_open {
             self.coop_debug_open = false;
+        } else if self.adventure_modal_open {
+            self.adventure_modal_open = false;
+            self.adventure_renaming = None;
+            self.adventure_importing = false;
         } else if self.multiplayer_open {
             self.multiplayer_open = false;
         } else if self.cheats_open {
@@ -1204,22 +1305,8 @@ impl Menus {
             }
         }
 
-        let mut corner_y = top;
-        if let Some(fps) = fps.filter(|_| !self.menu_open) {
-            egui::Area::new(Id::new("fps")).anchor(Align2::RIGHT_TOP, vec2(-14.0, corner_y)).interactable(false).show(&ctx, |ui| {
-                theme::hud_frame().inner_margin(Margin::symmetric(10, 4)).show(ui, |ui| {
-                    let color = if fps >= 55.0 { theme::GOOD } else if fps >= 28.0 { theme::OCHRE } else { theme::BAD };
-                    ui.add(egui::Label::new(RichText::new(format!("{fps:.0} FPS")).font(theme::semibold(12.5)).color(color)).extend());
-                });
-            });
-            corner_y += 34.0;
-        }
-        if fast {
-            egui::Area::new(Id::new("fast forward")).anchor(Align2::RIGHT_TOP, vec2(-14.0, corner_y)).interactable(false).show(&ctx, |ui| {
-                theme::hud_frame().inner_margin(Margin::symmetric(10, 4)).show(ui, |ui| {
-                    ui.add(egui::Label::new(theme::caps_text(&format!("Speed {}", self.speed_name), 11.5, theme::VIOLET_BRIGHT)).extend());
-                });
-            });
+        if !self.menu_open {
+            notices::performance_hud(&ctx, top, fps, fast.then_some(self.speed_up));
         }
 
         // Keep the slide and pointer coordinates on the same transform. Reset it
@@ -1246,7 +1333,7 @@ impl Menus {
         if !sub_open {
             self.session_modal(&ctx, name, program_id, fps, recompiled, jobs, waiting, saved, &mut actions);
         }
-        if let Some(confirm) = self.confirm {
+        if let Some(confirm) = self.confirm.clone() {
             self.confirm_dialog(&ctx, confirm, &mut actions);
         }
         actions
@@ -1355,13 +1442,18 @@ impl Menus {
                     });
                     self.slot = slot;
                     theme::custom_row(ui, "State", |ui| {
-                        if theme::button(ui, "Save  F5", Tone::Primary).clicked() {
+                        let allow_states = !self.in_multiplayer;
+                        if ui.add_enabled_ui(allow_states, |ui| theme::button(ui, "Save  F5", Tone::Primary)).inner.clicked() {
                             actions.push(Action::SaveState);
                         }
-                        if ui.add_enabled_ui(saved.is_some(), |ui| theme::button(ui, "Load  F8", Tone::Secondary)).inner.clicked() {
+                        if ui.add_enabled_ui(allow_states && saved.is_some(), |ui| theme::button(ui, "Load  F8", Tone::Secondary)).inner.clicked() {
                             actions.push(Action::LoadState);
                         }
-                        ui.label(RichText::new(tr(saved.unwrap_or("Empty slot")).as_ref()).font(theme::regular(12.0)).color(theme::TEXT_FAINT));
+                        if self.in_multiplayer {
+                            ui.label(RichText::new(tr("Disabled in shared co-op").as_ref()).font(theme::regular(12.0)).color(theme::OCHRE));
+                        } else {
+                            ui.label(RichText::new(tr(saved.unwrap_or("Empty slot")).as_ref()).font(theme::regular(12.0)).color(theme::TEXT_FAINT));
+                        }
                     });
 
                     theme::section(ui, "Screens");
@@ -1397,7 +1489,8 @@ impl Menus {
 
                     theme::section(ui, "Save data & tools");
                     theme::custom_row(ui, "Save data", |ui| {
-                        if theme::button(ui, "Import Azahar save", Tone::Secondary).clicked() {
+                        let can_import_azahar = !self.in_multiplayer && self.adventure_view.active_solo_name.is_none();
+                        if ui.add_enabled_ui(can_import_azahar, |ui| theme::button(ui, "Import Azahar save", Tone::Secondary)).inner.clicked() {
                             actions.push(Action::ImportAzaharSave);
                         }
                         if theme::button(ui, "Open folder", Tone::Secondary).clicked() {
@@ -1465,10 +1558,16 @@ impl Menus {
     }
 
     fn confirm_dialog(&mut self, ctx: &egui::Context, confirm: Confirm, actions: &mut Vec<Action>) {
-        let (title, body, yes) = match confirm {
-            Confirm::Reset => ("Reset the game", "The game restarts from its boot. Progress since your last save is lost.", "Reset"),
-            Confirm::Title => ("Back to the title screen", "The game stops. Progress since your last save is lost.", "Leave game"),
-            Confirm::Quit => ("Quit ALBW", "The game stops and ALBW closes. Progress since your last save is lost.", "Quit"),
+        let (title, body, yes, danger) = match &confirm {
+            Confirm::Reset => ("Reset the game", "The game restarts from its boot. Progress since your last save is lost.", "Reset", false),
+            Confirm::Title => ("Back to the title screen", "The game stops. Progress since your last save is lost.", "Leave game", false),
+            Confirm::Quit => ("Quit ALBW", "The game stops and ALBW closes. Progress since your last save is lost.", "Quit", true),
+            Confirm::DeleteAdventure { .. } => ("Delete this adventure?", "The adventure save and its backups will be permanently removed.", "Delete", true),
+            Confirm::DeleteSoloExport { .. } => ("Delete this solo copy?", "This independent solo copy will be permanently removed.", "Delete", true),
+        };
+        let extra_name = match &confirm {
+            Confirm::DeleteAdventure { name, .. } | Confirm::DeleteSoloExport { name, .. } => Some(name.as_str()),
+            _ => None,
         };
         egui::Area::new(Id::new("confirm_scrim")).order(Order::Foreground).fixed_pos(Pos2::ZERO).interactable(true).show(ctx, |ui| {
             let screen = ctx.content_rect();
@@ -1489,11 +1588,15 @@ impl Menus {
                 ui.set_width(380.0_f32.min((ctx.content_rect().width() - 30.0).max(100.0)));
                 egui::Frame::new().inner_margin(Margin::same(22)).show(ui, |ui| {
                     ui.label(RichText::new(tr(title).as_ref()).font(theme::semibold(16.0)).color(theme::TEXT));
+                    if let Some(item_name) = extra_name {
+                        ui.add_space(2.0);
+                        ui.label(RichText::new(item_name).font(theme::semibold(14.0)).color(theme::OCHRE_BRIGHT));
+                    }
                     ui.add_space(4.0);
                     ui.add(egui::Label::new(RichText::new(tr(body).as_ref()).color(theme::TEXT_DIM)).wrap());
                     ui.add_space(16.0);
                     theme::buttons_right(ui, |ui| {
-                        if theme::button(ui, yes, if confirm == Confirm::Quit { Tone::Danger } else { Tone::Primary }).clicked() {
+                        if theme::button(ui, yes, if danger { Tone::Danger } else { Tone::Primary }).clicked() {
                             answer = Some(true);
                         }
                         let cancel = theme::button(ui, "Cancel", Tone::Secondary);
@@ -1516,17 +1619,23 @@ impl Menus {
         match answer {
             Some(true) => {
                 self.confirm = None;
-                self.close_ingame_submodals();
                 match confirm {
                     Confirm::Reset => {
+                        self.close_ingame_submodals();
                         self.menu_open = false;
                         actions.push(Action::Reset);
                     }
                     Confirm::Title => {
+                        self.close_ingame_submodals();
                         self.menu_open = false;
                         actions.push(Action::Library);
                     }
-                    Confirm::Quit => actions.push(Action::Quit),
+                    Confirm::Quit => {
+                        self.close_ingame_submodals();
+                        actions.push(Action::Quit);
+                    }
+                    Confirm::DeleteAdventure { id, .. } => actions.push(Action::DeleteAdventure(id)),
+                    Confirm::DeleteSoloExport { id, .. } => actions.push(Action::DeleteSoloExport(id)),
                 }
             }
             Some(false) => self.confirm = None,
@@ -1656,6 +1765,9 @@ impl Menus {
     /// The multiplayer window, when open: a header saying how the player
     /// stands, two columns, and the buttons along the bottom.
     pub fn multiplayer(&mut self, ctx: &egui::Context, settings: &mut Settings, room: Option<&RoomView>) -> Vec<Action> {
+        if self.adventure_modal_open {
+            return self.adventure_modal(ctx);
+        }
         let mut actions = Vec::new();
         let before = settings.clone();
         let mut close = false;
@@ -1704,7 +1816,7 @@ impl Menus {
                 close = true;
             }
             if let Some(room) = room {
-                let leave = if room.port.is_some() { "Close room" } else { "Leave room" };
+                let leave = if room.hosting() { "Close room" } else { "Leave room" };
                 if theme::button_sized(&mut buttons, leave, Tone::Danger, 32.0).clicked() {
                     actions.push(Action::LeaveRoom);
                 }
@@ -1722,7 +1834,7 @@ impl Menus {
             // last, so that the focus goes through the window before its cross
             close |= mp_header(ui, header, room);
         });
-        if close || (popup.dismissed && !self.cheats_open && self.confirm.is_none() && self.message.is_none() && self.compiler_offer.is_none()) {
+        if close || (popup.dismissed && !self.adventure_modal_open && !self.cheats_open && self.confirm.is_none() && self.message.is_none() && self.compiler_offer.is_none()) {
             self.multiplayer_open = false;
         }
         if !was_link_redirect && self.settings_open && self.return_to_multiplayer {
@@ -1767,7 +1879,68 @@ impl Menus {
     }
 
     /// The rooms to join, by name or by address, and hosting one.
+    fn mp_internet(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
+        use zakuro_core::room::online::Code;
+        if let Some(view) = &self.internet {
+            theme::section(ui, "Internet");
+            let label = if view.waiting { "Waiting for the host…" } else { "Connecting…" };
+            ui.horizontal_wrapped(|ui| {
+                ui.spinner();
+                ui.label(RichText::new(tr(label).as_ref()).color(theme::OCHRE_BRIGHT));
+            });
+            if theme::button(ui, "Cancel", Tone::Secondary).clicked() {
+                actions.push(Action::LeaveRoom);
+            }
+            return;
+        }
+        theme::section(ui, "Host a room");
+        self.mp_adventure_card(ui, actions);
+        ui.label(RichText::new(tr("Share a code with up to two friends.").as_ref()).font(theme::regular(13.0)).color(theme::TEXT_DIM));
+        ui.add_space(3.0);
+        if theme::button_sized(ui, "Open room", Tone::Primary, 36.0).clicked() {
+            actions.push(Action::InternetHost);
+        }
+        ui.add_space(8.0);
+        theme::section(ui, "Join by code");
+        let edit = ui.add(theme::text_field(&mut self.internet_code, "K7PM-4QTX")
+            .font(theme::mono(19.0)).char_limit(32).desired_width(ui.available_width() - 24.0));
+        let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+        let valid = self.internet_code.parse::<Code>().is_ok();
+        if !self.internet_code.is_empty() && !valid && !edit.has_focus() && !self.code_pad {
+            ui.label(RichText::new(tr("Invalid room code.").as_ref()).color(theme::BAD));
+        }
+        ui.horizontal_wrapped(|ui| {
+            let go = ui.add_enabled_ui(valid, |ui| theme::button_sized(ui, "Join", Tone::Primary, 34.0)).inner;
+            if valid && (enter || go.clicked()) { actions.push(Action::InternetJoin); }
+            if theme::button(ui, "Keypad", Tone::Secondary).clicked() { self.code_pad = !self.code_pad; }
+        });
+        if self.code_pad {
+            let columns = if ui.available_width() > 336.0 { 8 } else { 6 };
+            egui::Grid::new("invite symbols").spacing(vec2(3.0, 3.0)).show(ui, |ui| {
+                for (i, c) in "ABCDEFGHJKLMNPQRSTUVWXYZ23456789".chars().enumerate() {
+                    if theme::button_sized(ui, &c.to_string(), Tone::Secondary, 26.0).clicked() && !valid {
+                        self.internet_code.push(c);
+                    }
+                    if (i + 1) % columns == 0 { ui.end_row(); }
+                }
+            });
+            if theme::button(ui, "⌫", Tone::Secondary).clicked() { self.internet_code.pop(); }
+        }
+    }
+
     fn mp_rooms(&mut self, ui: &mut Ui, settings: &mut Settings, actions: &mut Vec<Action>) {
+        if self.internet.is_none() {
+            ui.add_space(12.0);
+            ui.horizontal_wrapped(|ui| {
+                for (internet, name) in [(true, "Internet"), (false, "Local network")] {
+                    let tone = if self.internet_tab == internet { Tone::Primary } else { Tone::Secondary };
+                    if theme::button_sized(ui, name, tone, 32.0).clicked() { self.internet_tab = internet; }
+                }
+            });
+        }
+        if self.internet_tab || self.internet.is_some() {
+            return self.mp_internet(ui, actions);
+        }
         theme::section(ui, "Rooms nearby");
         if self.nearby.is_empty() {
             searching_card(ui);
@@ -1792,6 +1965,7 @@ impl Menus {
             }
         });
         theme::section(ui, "Host a room");
+        self.mp_adventure_card(ui, actions);
         theme::custom_row(ui, "Name", |ui| {
             ui.add(theme::text_field(&mut settings.room_name, &tf("{}'s room", &[&settings.nickname])).desired_width(ui.available_width().min(220.0)));
         });
@@ -1809,10 +1983,396 @@ impl Menus {
         });
     }
 
+    fn mp_adventure_card(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
+        let selected = self
+            .adventure_view
+            .selected_id
+            .as_deref()
+            .and_then(|id| self.adventure_view.adventures.iter().find(|a| a.id == id));
+        let title = selected.map_or_else(|| tr("New adventure").into_owned(), |a| a.name.clone());
+        let subtitle = selected.map_or_else(
+            || tr("Personal saves are never modified.").into_owned(),
+            |a| if a.empty { tr("Not saved yet").into_owned() } else { a.updated.clone() },
+        );
+        theme::card_frame().inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.label(theme::caps_text(&tr("Adventure"), 10.5, theme::TEXT_FAINT));
+                    ui.add(egui::Label::new(RichText::new(title).font(theme::semibold(14.0)).color(theme::TEXT)).truncate());
+                    ui.add(egui::Label::new(RichText::new(subtitle).font(theme::regular(12.0)).color(theme::TEXT_DIM)).truncate());
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if theme::button_sized(ui, "Choose…", Tone::Secondary, 30.0).clicked() {
+                        self.adventure_modal_open = true;
+                        theme::request_focus_first(ui.ctx());
+                    }
+                });
+            });
+        });
+        if let Some(name) = self.adventure_view.can_continue_solo.clone() {
+            theme::card_frame().inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.label(RichText::new(name).font(theme::semibold(13.5)).color(theme::OCHRE_BRIGHT));
+                        ui.label(RichText::new(tr("Continue this adventure in solo").as_ref()).font(theme::regular(12.0)).color(theme::TEXT_DIM));
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if theme::button_sized(ui, "Continue in solo", Tone::Secondary, 28.0).clicked() {
+                            actions.push(Action::ContinueAdventureSolo);
+                        }
+                    });
+                });
+            });
+        }
+        if let Some(solo_name) = self.adventure_view.active_solo_name.clone() {
+            theme::card_frame().inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(format!("{} · {solo_name}", tr("Solo copy"))).font(theme::semibold(13.0)).color(theme::OCHRE));
+                    if theme::button_sized(ui, "Return to personal save", Tone::Secondary, 28.0).clicked() {
+                        actions.push(Action::ReturnToPersonalSave);
+                    }
+                });
+            });
+        }
+    }
+
+    fn mp_adventure_sync_card(&self, ui: &mut Ui, sync: &AdventureSyncView, actions: &mut Vec<Action>) {
+        theme::section(ui, "Adventure");
+        theme::card_frame().inner_margin(Margin::symmetric(12, 9)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let title = if sync.adventure_name.is_empty() {
+                tr("Shared adventure").into_owned()
+            } else {
+                sync.adventure_name.clone()
+            };
+            ui.label(RichText::new(title).font(theme::semibold(14.0)).color(theme::TEXT));
+            ui.add_space(3.0);
+            match &sync.kind {
+                AdventureSyncKind::Idle => {}
+                AdventureSyncKind::WaitingHost => {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spinner();
+                        ui.label(RichText::new(tr("Waiting for the host's save…").as_ref()).color(theme::OCHRE_BRIGHT));
+                    });
+                    if theme::button_sized(ui, "Cancel", Tone::Secondary, 28.0).clicked() {
+                        actions.push(Action::CancelAdventureSync);
+                    }
+                }
+                AdventureSyncKind::Downloading { fraction, received_bytes, total_bytes } => {
+                    let label = if *total_bytes > 0 {
+                        let got_kb = (*received_bytes).div_ceil(1024);
+                        let tot_kb = (*total_bytes).div_ceil(1024);
+                        format!("{}  ·  {got_kb} / {tot_kb} KB", tr("Syncing adventure…"))
+                    } else {
+                        tr("Syncing adventure…").into_owned()
+                    };
+                    ui.label(RichText::new(label).color(theme::OCHRE_BRIGHT));
+                    theme::progress_bar(ui, *fraction, ui.available_width());
+                    if theme::button_sized(ui, "Cancel", Tone::Secondary, 28.0).clicked() {
+                        actions.push(Action::CancelAdventureSync);
+                    }
+                }
+                AdventureSyncKind::Verifying => {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spinner();
+                        ui.label(RichText::new(tr("Verifying save…").as_ref()).color(theme::OCHRE_BRIGHT));
+                    });
+                }
+                AdventureSyncKind::Synced => {
+                    theme::status(ui, "Adventure synced.", theme::GOOD);
+                }
+                AdventureSyncKind::Failed(reason) => {
+                    ui.label(RichText::new(tr("Could not retrieve the save.").as_ref()).font(theme::semibold(13.0)).color(theme::BAD));
+                    if !reason.is_empty() {
+                        ui.add(egui::Label::new(RichText::new(tr(reason).as_ref()).font(theme::regular(12.0)).color(theme::TEXT_DIM)).wrap());
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        if theme::button_sized(ui, "Retry", Tone::Primary, 28.0).clicked() {
+                            actions.push(Action::RetryAdventureSync);
+                        }
+                        if theme::button_sized(ui, "Cancel", Tone::Secondary, 28.0).clicked() {
+                            actions.push(Action::CancelAdventureSync);
+                        }
+                    });
+                }
+            }
+        });
+    }
+
+    pub fn adventure_modal(&mut self, ctx: &egui::Context) -> Vec<Action> {
+        let mut actions = Vec::new();
+        let mut close = false;
+        let top = if self.menu_open { TOP_BAR_HEIGHT } else { 0.0 };
+        let popup = theme::sheet(ctx, "adventures", vec2(680.0, 560.0), top, |ui| {
+            let full = ui.max_rect();
+            ui.allocate_rect(full, Sense::hover());
+            let header = Rect::from_min_size(full.min, vec2(full.width(), MP_HEADER));
+            let footer = Rect::from_min_max(pos2(full.left(), full.bottom() - MP_FOOTER), full.max);
+            let body = Rect::from_min_max(pos2(full.left(), header.bottom()), pos2(full.right(), footer.top()));
+
+            mp_column(ui, body, "adventure picker", |ui| {
+                theme::section(ui, "New adventure");
+                theme::card_frame().inner_margin(Margin::symmetric(12, 9)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        let w = (ui.available_width() - 180.0).clamp(140.0, 280.0);
+                        ui.add(theme::text_field(&mut self.adventure_new_name, "Adventure name").char_limit(36).desired_width(w));
+                        if theme::button_sized(ui, "Create", Tone::Primary, 30.0).clicked() {
+                            let name = self.adventure_new_name.trim().to_owned();
+                            actions.push(Action::CreateAdventure(name));
+                            self.adventure_new_name.clear();
+                        }
+                        let import_tone = if self.adventure_importing { Tone::Primary } else { Tone::Secondary };
+                        if theme::button_sized(ui, "Import personal save", import_tone, 30.0).clicked() {
+                            self.adventure_importing = !self.adventure_importing;
+                        }
+                    });
+                    if self.adventure_importing {
+                        ui.add_space(6.0);
+                        let any_slot = self.adventure_view.personal_slots.iter().any(|&b| b);
+                        ui.horizontal_wrapped(|ui| {
+                            for (idx, label) in [(0u8, "Save 1"), (1u8, "Save 2"), (2u8, "Save 3")] {
+                                let has = self.adventure_view.personal_slots[idx as usize];
+                                if ui.add_enabled_ui(has, |ui| theme::button_sized(ui, label, Tone::Secondary, 28.0)).inner.clicked() {
+                                    actions.push(Action::ImportAdventureSlot { name: self.adventure_new_name.trim().to_owned(), slot: Some(idx) });
+                                    self.adventure_new_name.clear();
+                                    self.adventure_importing = false;
+                                }
+                            }
+                            if ui.add_enabled_ui(any_slot, |ui| theme::button_sized(ui, "All slots", Tone::Secondary, 28.0)).inner.clicked() {
+                                actions.push(Action::ImportAdventureSlot { name: self.adventure_new_name.trim().to_owned(), slot: None });
+                                self.adventure_new_name.clear();
+                                self.adventure_importing = false;
+                            }
+                        });
+                    }
+                    ui.add_space(4.0);
+                    ui.add(egui::Label::new(RichText::new(tr("Personal saves are never modified.").as_ref()).font(theme::regular(12.0)).color(theme::TEXT_FAINT)).wrap());
+                });
+
+                theme::section(ui, "Adventures");
+                let selected_id = self.adventure_view.selected_id.clone();
+                if self.adventure_view.adventures.is_empty() {
+                    ui.label(RichText::new(tr("No shared adventures yet.").as_ref()).font(theme::regular(12.5)).color(theme::TEXT_DIM));
+                }
+                let entries = self.adventure_view.adventures.clone();
+                for entry in entries {
+                    let is_selected = selected_id.as_deref() == Some(entry.id.as_str());
+                    let stroke = if is_selected { theme::OCHRE_LINE } else { theme::LINE };
+                    egui::Frame::new()
+                        .fill(theme::RAISED)
+                        .stroke(Stroke::new(1.0, stroke))
+                        .corner_radius(CornerRadius::same(theme::RADIUS))
+                        .inner_margin(Margin::symmetric(12, 9))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            let renaming = self.adventure_renaming.as_ref().is_some_and(|(id, _)| id == &entry.id);
+                            if renaming {
+                                let mut done_rename = None;
+                                if let Some((_, draft)) = &mut self.adventure_renaming {
+                                    ui.horizontal_wrapped(|ui| {
+                                        let edit = ui.add(theme::text_field(draft, "Adventure name").char_limit(36).desired_width((ui.available_width() - 160.0).clamp(140.0, 280.0)));
+                                        let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                                        if theme::button_sized(ui, "Save", Tone::Primary, 28.0).clicked() || enter {
+                                            done_rename = Some(Some(draft.trim().to_owned()));
+                                        }
+                                        if theme::button_sized(ui, "Cancel", Tone::Secondary, 28.0).clicked() {
+                                            done_rename = Some(None);
+                                        }
+                                    });
+                                }
+                                if let Some(result) = done_rename {
+                                    self.adventure_renaming = None;
+                                    if let Some(new_name) = result.filter(|n| !n.is_empty()) {
+                                        actions.push(Action::RenameAdventure { id: entry.id.clone(), name: new_name });
+                                    }
+                                }
+                            } else {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.vertical(|ui| {
+                                        ui.spacing_mut().item_spacing.y = 2.0;
+                                        ui.label(RichText::new(&entry.name).font(theme::semibold(14.5)).color(if is_selected { theme::OCHRE_BRIGHT } else { theme::TEXT }));
+                                        let detail = if entry.empty { tr("Not saved yet").into_owned() } else { entry.updated.clone() };
+                                        ui.label(RichText::new(detail).font(theme::regular(12.0)).color(theme::TEXT_DIM));
+                                    });
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        if theme::button_sized(ui, "Delete", Tone::Danger, 28.0).clicked() {
+                                            self.confirm = Some(Confirm::DeleteAdventure { id: entry.id.clone(), name: entry.name.clone() });
+                                            theme::request_focus_first(ui.ctx());
+                                        }
+                                        if theme::button_sized(ui, "Duplicate", Tone::Secondary, 28.0).clicked() {
+                                            actions.push(Action::DuplicateAdventure { id: entry.id.clone(), name: format!("{} (2)", entry.name) });
+                                        }
+                                        if theme::button_sized(ui, "Rename", Tone::Secondary, 28.0).clicked() {
+                                            self.adventure_renaming = Some((entry.id.clone(), entry.name.clone()));
+                                        }
+                                        let pick_tone = if is_selected { Tone::Primary } else { Tone::Secondary };
+                                        if theme::button_sized(ui, "Resume", pick_tone, 28.0).clicked() {
+                                            actions.push(Action::SelectAdventure(Some(entry.id.clone())));
+                                            close = true;
+                                        }
+                                    });
+                                });
+                            }
+                        });
+                }
+
+                let solo_exports = self.adventure_view.solo_exports.clone();
+                if self.adventure_view.can_continue_solo.is_some() || !solo_exports.is_empty() {
+                    theme::section(ui, "Solo copies");
+                    if let Some(name) = self.adventure_view.can_continue_solo.clone() {
+                        theme::card_frame().inner_margin(Margin::symmetric(12, 9)).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal_wrapped(|ui| {
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 2.0;
+                                    ui.label(RichText::new(name).font(theme::semibold(14.0)).color(theme::OCHRE_BRIGHT));
+                                    ui.label(RichText::new(tr("Continue this adventure in solo").as_ref()).font(theme::regular(12.0)).color(theme::TEXT_DIM));
+                                });
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if theme::button_sized(ui, "Continue in solo", Tone::Primary, 28.0).clicked() {
+                                        actions.push(Action::ContinueAdventureSolo);
+                                        close = true;
+                                    }
+                                });
+                            });
+                        });
+                    }
+                    for entry in solo_exports {
+                        theme::card_frame().inner_margin(Margin::symmetric(12, 9)).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal_wrapped(|ui| {
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 2.0;
+                                    ui.label(RichText::new(&entry.name).font(theme::semibold(14.0)).color(theme::TEXT));
+                                    ui.label(RichText::new(&entry.updated).font(theme::regular(12.0)).color(theme::TEXT_DIM));
+                                });
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    if theme::button_sized(ui, "Delete", Tone::Danger, 28.0).clicked() {
+                                        self.confirm = Some(Confirm::DeleteSoloExport { id: entry.id.clone(), name: entry.name.clone() });
+                                        theme::request_focus_first(ui.ctx());
+                                    }
+                                    if theme::button_sized(ui, "Play solo", Tone::Primary, 28.0).clicked() {
+                                        actions.push(Action::PlaySoloExport(entry.id.clone()));
+                                        close = true;
+                                    }
+                                });
+                            });
+                        });
+                    }
+                }
+            });
+
+            let painter = ui.painter_at(footer);
+            painter.rect_filled(footer, CornerRadius { nw: 0, ne: 0, sw: 12, se: 12 }, theme::PANEL_HEADER);
+            painter.line_segment([footer.left_top(), footer.right_top()], Stroke::new(1.0, theme::LINE_STRONG));
+            let inner = footer.shrink2(vec2(18.0, 0.0));
+            let mut buttons = ui.new_child(UiBuilder::new().max_rect(inner).layout(Layout::right_to_left(Align::Center)));
+            buttons.spacing_mut().item_spacing.x = 8.0;
+            if theme::button_sized(&mut buttons, "Done", Tone::Secondary, 32.0).clicked() {
+                close = true;
+            }
+            if theme::button_sized(&mut buttons, "Open folder", Tone::Faint, 32.0).clicked() {
+                actions.push(Action::OpenAdventureFolder);
+            }
+            if self.adventure_view.selected_id.is_some()
+                && theme::button_sized(&mut buttons, "New adventure", Tone::Secondary, 32.0).clicked()
+            {
+                actions.push(Action::SelectAdventure(None));
+            }
+            let hdr_painter = ui.painter_at(header);
+            royal::header(&hdr_painter, header);
+            hdr_painter.line_segment([header.left_bottom(), header.right_bottom()], Stroke::new(1.0, theme::LINE_STRONG));
+            let title_galley = theme::caps(&hdr_painter, &tr("Adventures"), 12.5, theme::OCHRE_BRIGHT);
+            hdr_painter.galley(
+                pos2(header.left() + 20.0, header.center().y - title_galley.size().y / 2.0 + theme::serif_nudge(12.5 * 1.32)),
+                title_galley,
+                theme::OCHRE_BRIGHT,
+            );
+            let mut right = ui.new_child(
+                UiBuilder::new()
+                    .max_rect(Rect::from_min_max(pos2(header.left() + 12.0, header.top()), pos2(header.right() - 12.0, header.bottom())))
+                    .layout(Layout::right_to_left(Align::Center)),
+            );
+            close |= theme::close_button(&mut right).clicked();
+        });
+        if close || (popup.dismissed && self.confirm.is_none() && self.message.is_none()) {
+            self.adventure_modal_open = false;
+            self.adventure_renaming = None;
+            self.adventure_importing = false;
+        }
+        actions
+    }
+
+    pub fn overlay_feedback(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
+        let now = Instant::now();
+        if !self.game_running {
+            if self.toast.as_ref().is_some_and(|(_, since)| now.duration_since(*since).as_secs_f32() >= 3.0) {
+                self.toast = None;
+            }
+            if let Some((text, since)) = &self.toast {
+                let age = now.duration_since(*since).as_secs_f32();
+                notices::toast(ctx, &tr(text), None, age, 3.0 - age);
+            }
+        }
+        if !self.multiplayer_open && !self.adventure_modal_open {
+            if let Some(sync) = &self.adventure_sync {
+                let top = self.menu_open.then_some(TOP_BAR_HEIGHT + 12.0);
+                match &sync.kind {
+                    AdventureSyncKind::WaitingHost => {
+                        notices::sync_toast(ctx, &tr("Waiting for the host's save…"), None, top);
+                    }
+                    AdventureSyncKind::Downloading { fraction, .. } => {
+                        notices::sync_toast(ctx, &tr("Syncing adventure…"), Some(*fraction), top);
+                    }
+                    AdventureSyncKind::Verifying => {
+                        notices::sync_toast(ctx, &tr("Verifying save…"), Some(1.0), top);
+                    }
+                    AdventureSyncKind::Idle | AdventureSyncKind::Synced | AdventureSyncKind::Failed(_) => {}
+                }
+            }
+        }
+        if !self.menu_open {
+            if let Some(confirm) = self.confirm.clone() {
+                self.confirm_dialog(ctx, confirm, actions);
+            }
+        }
+    }
+
     /// The room's players, its free spots, and its Download Play.
     fn mp_players(&mut self, ui: &mut Ui, room: &RoomView, actions: &mut Vec<Action>, settings: &Settings) {
+        if let Some(sync) = &room.adventure {
+            if !matches!(sync.kind, AdventureSyncKind::Idle) {
+                self.mp_adventure_sync_card(ui, sync, actions);
+            }
+        }
+        if let Some(view) = &self.internet {
+            if view.reconnecting {
+                theme::status(ui, "Reconnecting…", theme::OCHRE_BRIGHT);
+            }
+            for (id, name) in &view.pending {
+                theme::card_frame().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(RichText::new(tf("{} wants to join", &[name])).font(theme::semibold(15.0)).color(theme::OCHRE_BRIGHT));
+                    ui.horizontal_wrapped(|ui| {
+                        for (yes, label) in [(true, "Accept"), (false, "Decline")] {
+                            if theme::button_sized(ui, label, if yes { Tone::Primary } else { Tone::Secondary }, 30.0).clicked() {
+                                actions.push(Action::InternetDecide(*id, yes));
+                            }
+                        }
+                    });
+                });
+            }
+        }
         theme::section(ui, "Players");
-        let hosting = room.port.is_some();
+        let hosting = room.hosting();
         for member in &room.members {
             member_card(ui, member, hosting, actions);
         }
@@ -1874,7 +2434,25 @@ impl Menus {
 
     /// Invitations and settings for companions in this room.
     fn mp_invite(&mut self, ui: &mut Ui, settings: &mut Settings, room: &RoomView) {
-        if !room.addresses.is_empty() {
+        if let Some(view) = &self.internet {
+            theme::section(ui, "Room code");
+            theme::card_frame().inner_margin(Margin::symmetric(12, 10)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(&view.code).font(theme::mono(22.0)).color(theme::OCHRE_BRIGHT));
+                    if theme::button(ui, "Copy", Tone::Secondary).clicked() {
+                        ui.ctx().copy_text(view.code.clone());
+                        self.toast = Some((tr("Code copied").into_owned(), Instant::now()));
+                    }
+                });
+            });
+            for (mac, ms) in &view.ping {
+                if let Some(m) = room.members.iter().find(|m| m.mac == *mac) {
+                    let colour = match ms { 0..=90 => theme::TEXT, 91..=180 => theme::OCHRE_BRIGHT, _ => theme::BAD };
+                    ui.label(RichText::new(format!("{}  ·  {} ms", m.nickname, ms)).font(theme::semibold(13.0)).color(colour));
+                }
+            }
+        } else if !room.addresses.is_empty() {
             theme::section(ui, "Invite");
             for (label, address) in &room.addresses {
                 theme::card_frame().inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
@@ -1896,7 +2474,7 @@ impl Menus {
             }
             ui.add(
                 egui::Label::new(
-                    RichText::new(tr("Local players can find your room in Multiplayer. For online play, forward the port and share your public address and port.").as_ref())
+                    RichText::new(tr("Local network").as_ref())
                         .font(theme::regular(12.0))
                         .color(theme::TEXT_FAINT),
                 )
@@ -3104,7 +3682,7 @@ fn mp_header(ui: &mut Ui, rect: Rect, room: Option<&RoomView>) -> bool {
     let closed = theme::close_button(&mut right).clicked();
     let (status, colour) = match room {
         None => ("Not in a room", theme::TEXT_DIM),
-        Some(room) if room.port.is_some() => ("Hosting", theme::VIOLET_BRIGHT),
+        Some(room) if room.hosting() => ("Hosting", theme::VIOLET_BRIGHT),
         Some(_) => ("In a room", theme::OCHRE),
     };
     let chips = Rect::from_min_max(pos2(title_right + 14.0, rect.top()), pos2(right.min_rect().left() - 8.0, rect.bottom()));
@@ -3156,6 +3734,7 @@ fn room_banner(ui: &mut Ui, rect: Rect, room: &RoomView) {
     job.wrap = egui::text::TextWrapping::truncate_at_width(room_width);
     let name = painter.layout_job(job);
     let how = match room.port {
+        None if room.internet => tr("Internet").into_owned(),
         Some(port) => tf("Hosted on this computer, port {}", &[&port]),
         None => tr("Joined").into_owned(),
     };
@@ -4270,6 +4849,7 @@ mod tests {
 
     fn client_room() -> RoomView {
         RoomView {
+            internet: false,
             name: "player's room".into(),
             addresses: Vec::new(),
             members: vec![
@@ -4280,11 +4860,13 @@ mod tests {
             port: None,
             download_play: None,
             coop_note: None,
+            adventure: None,
         }
     }
 
     fn host_room(addresses: usize) -> RoomView {
         RoomView {
+            internet: false,
             name: "player's room".into(),
             addresses: (0..addresses).map(|i| (format!("Net {i}"), format!("192.168.1.{}:24873", 10 + i))).collect(),
             members: vec![
@@ -4295,6 +4877,7 @@ mod tests {
             port: Some(24873),
             download_play: None,
             coop_note: None,
+            adventure: None,
         }
     }
 
@@ -4304,6 +4887,10 @@ mod tests {
         (0..60).any(|tabs| {
             let ctx = context();
             let mut menus = Menus { menu_open: true, multiplayer_open: true, ..Menus::default() };
+            if matches!(wanted, Action::InternetHost | Action::InternetJoin) {
+                menus.internet_tab = true;
+                menus.internet_code = "K7PM-4QTX".into();
+            }
             menus.nearby.push(NearbyRoom { name: "player's room".into(), address: "127.0.0.1:24873".into(), members: 1, most: 4, password: false });
             let mut settings = Settings::default();
             settings.room_address = "127.0.0.1:24873".into();
@@ -4360,6 +4947,10 @@ mod tests {
         }
         let small = Rect::from_min_size(Pos2::ZERO, Vec2::new(960.0, 500.0));
         assert!(reached_by_tabs(small, Some(&client_room()), &Action::LeaveRoom), "a small window too");
+        for size in [screen, small] {
+            assert!(reached_by_tabs(size, None, &Action::InternetHost));
+            assert!(reached_by_tabs(size, None, &Action::InternetJoin));
+        }
 
         // 3. Co-op Debug: the first toggle follows the close button.
         let ctx = context();
@@ -4557,5 +5148,68 @@ mod tests {
         assert_eq!(settings.speed_up, initial_speed);
         assert_eq!(settings.speed_up_toggles, initial_toggle);
         assert!(menus.rebinding.is_none() && menus.rebinding_pad.is_none());
+    }
+
+    #[test]
+    fn adventure_picker_fits_narrow_and_wide_windows_and_guards_coop_states() {
+        let mut settings = Settings::default();
+        for (w, h) in [(640.0, 480.0), (1280.0, 720.0)] {
+            let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h));
+            let ctx = context();
+            let mut menus = Menus {
+                multiplayer_open: true,
+                adventure_modal_open: true,
+                adventure_view: AdventureLobbyView {
+                    adventures: vec![AdventureEntryView {
+                        id: "adv-1".into(),
+                        name: "Hyrule Duo".into(),
+                        updated: "saved just now".into(),
+                        empty: false,
+                    }],
+                    solo_exports: vec![AdventureEntryView {
+                        id: "solo-1".into(),
+                        name: "Hyrule Solo".into(),
+                        updated: "saved just now".into(),
+                        empty: false,
+                    }],
+                    selected_id: Some("adv-1".into()),
+                    active_solo_name: None,
+                    can_continue_solo: Some("Hyrule Duo".into()),
+                    personal_slots: [true, false, false],
+                },
+                ..Menus::default()
+            };
+            run(&ctx, screen, 2, |ui| {
+                let _ = menus.multiplayer(ui.ctx(), &mut settings, None);
+            });
+            let win = area(&ctx, "adventures");
+            assert!(screen.contains_rect(win), "{w}x{h}: {win:?}");
+        }
+
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0));
+        let reaches_state_action = |in_multiplayer: bool, wanted: &Action| -> bool {
+            (0..32).any(|tabs| {
+                let ctx = context();
+                let mut menus = Menus { menu_open: true, in_multiplayer, ..Menus::default() };
+                let mut step = |events: Vec<egui::Event>| {
+                    let mut actions = Vec::new();
+                    let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+                    ctx.run_ui(input, |ui| {
+                        actions.extend(menus.game(ui, "ALBW", Some(ALBW_EUR_PROGRAM_ID), Some(60.0), true, false, &[], 0, Some("saved just now")));
+                    })
+                    .drop_without_applying_deltas();
+                    actions
+                };
+                step(Vec::new());
+                for _ in 0..tabs {
+                    step(vec![key_event(Key::Tab, false)]);
+                }
+                step(vec![key_event(Key::Space, false)]).contains(wanted)
+            })
+        };
+        assert!(!reaches_state_action(true, &Action::SaveState));
+        assert!(!reaches_state_action(true, &Action::LoadState));
+        assert!(reaches_state_action(false, &Action::SaveState));
+        assert!(reaches_state_action(false, &Action::LoadState));
     }
 }

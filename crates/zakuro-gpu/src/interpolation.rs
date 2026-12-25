@@ -95,6 +95,25 @@ fn nearest(drawn: &Drawn, place: usize, now: &Uniforms, placing: u128) -> Option
     }
 }
 
+// ALBW's rigid world shaders use two copies of the camera transform and
+// a single model matrix. Indexed reads make unrelated, often stale palette
+// rows look like transforms too. Including them in the distance can pair a
+// plant with its neighbour when the game reorders a batch.
+const MODEL: u128 = 7 << 25;
+const VIEW: u128 = (7 << 3) | (7 << 90);
+const VIEW_ROWS: [usize; 6] = [3, 4, 5, 90, 91, 92];
+type View = [Vec4; 6];
+
+fn world_layout(u: &Uniforms) -> bool {
+    u[93] == [0.0, 1.0, 2.0, 3.0]
+        && u[95] == [3.0, 4.0, 5.0, 6.0]
+        && u[3..6].iter().flatten().zip(u[90..93].iter().flatten()).all(|(a, b)| (a - b).abs() < 0.002)
+}
+
+fn close_rows(before: &[Vec4], now: &[Vec4]) -> bool {
+    before.iter().flatten().zip(now.iter().flatten()).all(|(a, b)| (a - b).abs() < JUMP)
+}
+
 /// what frame interpolation keeps of the draws of a frame and the one before.
 #[derive(Default)]
 pub(crate) struct Interpolation {
@@ -112,6 +131,10 @@ pub(crate) struct Interpolation {
     /// between, a texture's offset into a sheet of sprites or a flag are as
     /// the frame's.
     placing: HashMap<(u64, u32, u16, u16), (u128, u128)>,
+    // A tile entering the viewport has no matching draw but still needs
+    // the same camera as the neighbouring tiles to avoid seams.
+    previous_view: Option<View>,
+    current_view: Option<View>,
     /// this frame's counts, see Matches.
     draws: u32,
     matched: u32,
@@ -169,6 +192,9 @@ impl Interpolation {
             .placing
             .entry((vertex.fingerprint(), vertex.entry_point, outputs, coordinates))
             .or_insert_with(|| vertex.uniforms_feeding(outputs, coordinates));
+        if placing & (MODEL | VIEW) == (MODEL | VIEW) && world_layout(&vertex.float_uniforms) {
+            return self.world_draw(key, place, &vertex.float_uniforms);
+        }
         let drawn = self.before.get_mut(&key)?;
         let now = self.now.get_mut(&key)?;
         let found = nearest(drawn, place, &now.uniforms[place], placing | shared)?;
@@ -235,6 +261,51 @@ impl Interpolation {
         Some(between)
     }
 
+    /// Interpolate the camera even for newly visible objects. Keep the
+    /// current animation frame, including texture transforms and atlas UVs.
+    fn world_draw(&mut self, key: u64, place: usize, now: &Uniforms) -> Option<Box<Uniforms>> {
+        let view = VIEW_ROWS.map(|i| now[i]);
+        let main_view = *self.current_view.get_or_insert(view);
+        let model = self.before.get_mut(&key).and_then(|drawn| {
+            let found = nearest(drawn, place, now, MODEL)?;
+            let before = &drawn.uniforms[found];
+            // A different grid cell is not motion, even far from the
+            // origin. Leave the old instance available for a later draw.
+            if !world_layout(before) || !close_rows(&before[25..28], &now[25..28]) {
+                return None;
+            }
+            drawn.taken[found] = true;
+            Some(before)
+        });
+        let old_view = match model {
+            Some(before) => VIEW_ROWS.map(|i| before[i]),
+            None if view == main_view => self.previous_view?,
+            None => return None,
+        };
+        // A camera-only match also contributes a valid intermediate draw.
+        self.matched += 1;
+        if !close_rows(&old_view, &view) {
+            self.jumped += 1;
+            return None;
+        }
+        if old_view == view && model.is_none_or(|before| before[25..28] == now[25..28]) {
+            return None;
+        }
+        let mut between = self.spare.take().unwrap_or_else(|| Box::new([[0.0; 4]; FLOAT_UNIFORMS]));
+        *between = *now;
+        let midpoint = |a: Vec4, b: Vec4| std::array::from_fn(|i| a[i] + (b[i] - a[i]) * 0.5);
+        for (row, old) in VIEW_ROWS.into_iter().zip(old_view) {
+            between[row] = midpoint(old, now[row]);
+        }
+        if let Some(before) = model {
+            for row in 25..28 {
+                between[row] = midpoint(before[row], now[row]);
+            }
+        }
+        self.moved += 1;
+        Some(between)
+    }
+
     /// takes back the uniforms draw gave.
     pub(crate) fn give_back(&mut self, uniforms: Box<Uniforms>) {
         self.spare = Some(uniforms);
@@ -243,6 +314,7 @@ impl Interpolation {
     /// the frame is done, its draws are the ones the next frame's match,
     /// and how they matched the frame before's.
     pub(crate) fn frame_done(&mut self) -> Matches {
+        self.previous_view = self.current_view.take();
         let matches = Matches { draws: self.draws, matched: self.matched, moved: self.moved, jumped: self.jumped, jumping: self.jumping };
         let mut older = std::mem::replace(&mut self.before, std::mem::take(&mut self.now));
         for drawn in self.before.values_mut() {
@@ -305,6 +377,76 @@ mod tests {
         unit.float_uniforms[0] = [1.0, 0.0, 0.0, x];
         unit.float_uniforms[1] = [0.0, 1.0, 0.0, 2.0];
         unit
+    }
+
+    fn world(camera: f32, x: f32, atlas: f32) -> ShaderUnit {
+        let mut unit = ShaderUnit::new();
+        let u = &mut unit.float_uniforms;
+        for i in 0..3 {
+            u[3 + i][i] = 1.0;
+            u[90 + i][i] = 1.0;
+            u[25 + i][i] = 1.0;
+        }
+        u[3][3] = camera;
+        u[90][3] = camera;
+        u[25][3] = x;
+        u[12][3] = atlas;
+        u[93] = [0.0, 1.0, 2.0, 3.0];
+        u[95] = [3.0, 4.0, 5.0, 6.0];
+        unit
+    }
+
+    #[test]
+    fn reordered_plants_keep_their_cells_and_current_animation() {
+        let mut interp = Interpolation::default();
+        for x in [14.5, 15.5] {
+            let mut item = world(10.0, x, 0.0);
+            item.float_uniforms[40][0] = x * 20.0;
+            interp.draw(&registers(6), &item, None, true);
+        }
+        interp.frame_done();
+        for x in [15.5, 14.5] {
+            let mut item = world(10.25, x, 0.25);
+            item.float_uniforms[40][0] = (30.0 - x) * 20.0;
+            let mid = interp.draw(&registers(6), &item, None, true).unwrap();
+            assert_eq!(mid[3][3], 10.125);
+            assert_eq!(mid[90][3], 10.125);
+            assert_eq!(mid[25][3], x);
+            assert_eq!(mid[12][3], 0.25);
+            assert_eq!(mid[40], item.float_uniforms[40]);
+            interp.give_back(mid);
+        }
+        assert!(interp.frame_done().smooth());
+    }
+
+    #[test]
+    fn new_ground_shares_the_camera_but_not_the_old_model() {
+        let mut interp = Interpolation::default();
+        interp.draw(&registers(6), &world(10.0, 50.0, 0.0), None, true);
+        interp.frame_done();
+        for (n, x) in [(6, 51.0), (12, 49.0), (6, 50.25)] {
+            let mid = interp.draw(&registers(n), &world(10.25, x, 0.0), None, true).unwrap();
+            assert_eq!(mid[3][3], 10.125);
+            assert_eq!(mid[25][3], if x == 50.25 { 50.125 } else { x });
+            interp.give_back(mid);
+        }
+        interp.frame_done();
+        assert!(interp.draw(&registers(6), &world(20.0, 51.0, 0.0), None, true).is_none());
+        assert!(!interp.frame_done().smooth());
+    }
+
+    #[test]
+    fn unrelated_shaders_still_use_generic_interpolation() {
+        let mut interp = Interpolation::default();
+        for atlas in [0.0, 0.25] {
+            let mut item = world(10.0, 12.0, atlas);
+            item.float_uniforms[93] = [0.0; 4];
+            let mid = interp.draw(&registers(6), &item, None, true);
+            if atlas != 0.0 {
+                assert_eq!(mid.unwrap()[12][3], 0.125);
+            }
+            interp.frame_done();
+        }
     }
 
     /// a draw that moved between two frames is drawn in between halfway,

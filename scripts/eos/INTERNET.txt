@@ -1,0 +1,37 @@
+ALBW  |  Test privé du multijoueur Internet  |  Windows x64
+
+Extrais tout le ZIP dans un nouveau dossier. Garde online et overrides à côté
+de ALBW.exe. Ouvre ta copie du jeu et utilise la même version que tes amis.
+Pour tes premiers essais, utilise une copie de ta sauvegarde.
+
+Dans le jeu, ouvre F1 > Multijoueur > Internet.
+Choisis Ouvrir le salon, puis Copier et envoie le code en privé.
+Ton ami choisit Rejoindre par code. Accepte sa demande dans Multijoueur.
+
+Une première connexion peut prendre quelques secondes. En cas d'échec,
+vérifie ta connexion et réessaie. Le lanceur Epic n'est pas nécessaire.
+Si le module ne démarre pas, installe le redistribuable Microsoft Visual C++
+x64 depuis https://aka.ms/vs/17/release/vc_redist.x64.exe puis relance ALBW.
+
+Le portefeuille est commun. Les achats simultanés restent expérimentaux.
+Le réseau local et le jeu solo restent disponibles sans le module Internet.
+Cette archive de test est réservée au groupe invité. Ne la publie pas.
+
+Conditions d'utilisation du module Internet
+
+Le module utilise Epic Online Services pour l'identification de l'appareil,
+la recherche du salon et le relais des données de jeu. Ton pseudo est
+visible par les autres joueurs. Consulte https://www.epicgames.com/privacypolicy
+avant d'utiliser ce mode. Si tu refuses ces conditions, utilise le mode local.
+
+Les composants Epic sont fournis en l'état pour une utilisation avec ALBW.
+Dans la mesure permise par la loi, toute déclaration, garantie, condition
+et responsabilité relative aux composants Epic est expressément exclue.
+Epic conserve tous ses droits sur ces composants. La licence MIT du projet
+ne leur est pas applicable.
+
+Epic Online Services components are provided as-is for use with ALBW.
+To the extent permitted by law, all representations, warranties, conditions
+and liabilities relating to Epic materials are expressly disclaimed.
+Epic retains all rights in its components. The project MIT license does
+not apply to those components.

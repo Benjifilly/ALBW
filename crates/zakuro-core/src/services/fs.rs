@@ -1,8 +1,8 @@
 //! fs:USER, the filesystem service, plus the file and directory sessions it
 //! hands out.
 
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::collections::{BTreeSet, HashMap};
+use std::path::{Component, Path, PathBuf};
 
 use zakuro_common::result::{errors, ResultCode};
 
@@ -196,6 +196,8 @@ pub struct OpenArchive {
 pub struct OpenDirectory {
     entries: Vec<DirectoryEntry>,
     cursor: usize,
+    #[serde(skip)]
+    host_path: Option<PathBuf>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -206,6 +208,20 @@ pub struct FsState {
     /// A disposable paused render may read an open file, never mutate host storage.
     #[serde(skip)]
     pub preview: bool,
+    #[serde(skip)]
+    pub(crate) savedata_override: Option<PathBuf>,
+    #[serde(skip)]
+    pub(crate) savedata_dirty: bool,
+    #[serde(skip)]
+    pub(crate) savedata_dirty_paths: BTreeSet<PathBuf>,
+    #[serde(skip)]
+    pub(crate) savedata_revision: u64,
+    #[serde(skip)]
+    pub(crate) savedata_commit_pending: Option<u64>,
+    #[serde(skip)]
+    pub(crate) savedata_format_path: Option<PathBuf>,
+    #[serde(skip)]
+    link_counts: HashMap<u32, u32>,
     pub archives: HashMap<u64, OpenArchive>,
     pub next_archive: u64,
     /// the files, which a saved state keeps apart, see SavedFile.
@@ -225,6 +241,13 @@ impl Default for FsState {
         FsState {
             user_dir: PathBuf::from("user"),
             preview: false,
+            savedata_override: None,
+            savedata_dirty: false,
+            savedata_dirty_paths: BTreeSet::new(),
+            savedata_revision: 0,
+            savedata_commit_pending: None,
+            savedata_format_path: None,
+            link_counts: HashMap::new(),
             archives: HashMap::new(),
             next_archive: 0,
             files: HashMap::new(),
@@ -238,6 +261,120 @@ impl Default for FsState {
 }
 
 impl FsState {
+    pub fn set_savedata_override(&mut self, dir: Option<PathBuf>) -> Result<(), &'static str> {
+        if self.open_savedata_handles() > 0 {
+            return Err("cannot switch savedata while handles are open");
+        }
+        self.savedata_override = dir;
+        self.savedata_dirty = false;
+        self.savedata_dirty_paths.clear();
+        self.savedata_commit_pending = None;
+        self.savedata_format_path = None;
+        Ok(())
+    }
+
+    pub fn savedata_override(&self) -> Option<&Path> {
+        self.savedata_override.as_deref()
+    }
+
+    pub fn open_savedata_handles(&self) -> usize {
+        let archives = self.archives.values().filter(|a| a.id == ARCHIVE_SAVEDATA).count();
+        let files = self.open_savedata_file_handles();
+        let dirs = self
+            .directories
+            .values()
+            .filter(|d| d.host_path.as_deref().is_some_and(|p| self.is_savedata_handle_path(p)))
+            .count();
+        archives + files + dirs
+    }
+
+    pub fn savedata_revision(&self) -> u64 {
+        self.savedata_revision
+    }
+
+    pub fn take_savedata_commit(&mut self) -> Option<u64> {
+        self.savedata_commit_pending.take()
+    }
+
+    pub fn has_dirty_savedata(&self) -> bool {
+        self.savedata_dirty
+    }
+
+    pub fn force_commit_savedata(&mut self) -> Result<Option<u64>, &'static str> {
+        if self.preview || !self.savedata_dirty {
+            return Ok(None);
+        }
+        self.commit_dirty_savedata()
+            .map(Some)
+            .map_err(|_| "failed to flush savedata")
+    }
+
+    fn savedata_archive(&self, program_id: u64) -> HostArchive {
+        match &self.savedata_override {
+            Some(dir) => HostArchive::at(dir.clone()),
+            None => HostArchive::save_data(&self.user_dir, program_id),
+        }
+    }
+
+    fn open_savedata_file_handles(&self) -> usize {
+        self.files
+            .values()
+            .filter(|f| matches!(&f.backing, FileBacking::Host(p) if self.is_savedata_handle_path(p)))
+            .count()
+    }
+
+    fn is_savedata_handle_path(&self, path: &Path) -> bool {
+        let personal = self.user_dir.join("savedata");
+        if path_is_under(path, &personal) {
+            return true;
+        }
+        self.savedata_override
+            .as_deref()
+            .is_some_and(|root| path_is_under(path, root))
+    }
+
+    fn is_active_savedata_path(&self, path: &Path) -> bool {
+        match self.savedata_override.as_deref() {
+            Some(root) => path_is_under(path, root),
+            None => path_is_under(path, &self.user_dir.join("savedata")),
+        }
+    }
+
+    fn mark_savedata_dirty(&mut self, path: Option<PathBuf>) {
+        self.savedata_dirty = true;
+        if let Some(path) = path {
+            self.savedata_dirty_paths.insert(path);
+        }
+    }
+
+    fn commit_dirty_savedata(&mut self) -> Result<u64, ResultCode> {
+        for path in &self.savedata_dirty_paths {
+            if path.is_file() {
+                host_archive::fsync_file(path).map_err(|error| {
+                    log::error!("fs: fsync {path:?} failed: {error}");
+                    host_archive::io_error_code(&error)
+                })?;
+            }
+        }
+        let format_path = self
+            .savedata_format_path
+            .clone()
+            .or_else(|| self.savedata_override.as_ref().map(|d| HostArchive::at(d).format_path()));
+        if let Some(fmt) = format_path {
+            if fmt.is_file() {
+                host_archive::fsync_file(&fmt).map_err(|error| {
+                    log::error!("fs: fsync {fmt:?} failed: {error}");
+                    host_archive::io_error_code(&error)
+                })?;
+            }
+        }
+        self.savedata_dirty = false;
+        self.savedata_dirty_paths.clear();
+        self.savedata_revision = self.savedata_revision.saturating_add(1);
+        self.savedata_commit_pending = Some(self.savedata_revision);
+        Ok(self.savedata_revision)
+    }
+
     fn add_archive(&mut self, archive: OpenArchive) -> u64 {
         self.next_archive += 1;
         let handle = self.next_archive;
@@ -257,6 +394,78 @@ impl FsState {
         let id = self.next_directory;
         self.directories.insert(id, directory);
         id
+    }
+}
+
+pub(crate) fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    let mut stack: Vec<Component<'_>> = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(stack.last(), Some(Component::Normal(_))) {
+                    stack.pop();
+                } else {
+                    stack.push(component);
+                }
+            }
+            _ => stack.push(component),
+        }
+    }
+    for component in stack {
+        match component {
+            Component::Prefix(prefix) => {
+                let raw = prefix.as_os_str().to_string_lossy();
+                if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+                    normalized.push(stripped);
+                } else {
+                    normalized.push(prefix.as_os_str());
+                }
+            }
+            _ => normalized.push(component.as_os_str()),
+        }
+    }
+    normalized
+}
+
+fn component_eq(a: &Component<'_>, b: &Component<'_>) -> bool {
+    #[cfg(windows)]
+    {
+        a.as_os_str()
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&b.as_os_str().to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
+pub(crate) fn path_is_under(path: &Path, root: &Path) -> bool {
+    let norm_path = normalize_lexical(path);
+    let norm_root = normalize_lexical(root);
+    let mut p_iter = norm_path.components();
+    for r in norm_root.components() {
+        match p_iter.next() {
+            Some(p) if component_eq(&p, &r) => {}
+            _ => return false,
+        }
+    }
+    !norm_root.as_os_str().is_empty()
+}
+
+pub(crate) fn same_lexical_path(a: &Path, b: &Path) -> bool {
+    let norm_a = normalize_lexical(a);
+    let norm_b = normalize_lexical(b);
+    let mut iter_a = norm_a.components();
+    let mut iter_b = norm_b.components();
+    loop {
+        match (iter_a.next(), iter_b.next()) {
+            (Some(ca), Some(cb)) if component_eq(&ca, &cb) => {}
+            (None, None) => return true,
+            _ => return false,
+        }
     }
 }
 
@@ -309,7 +518,7 @@ fn host_archive_for(system: &System, archive_id: u32, path: &[u8]) -> Option<Hos
             .map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()))
     };
     match archive_id {
-        ARCHIVE_SAVEDATA => Some(HostArchive::save_data(base, system.kernel.program_id)),
+        ARCHIVE_SAVEDATA => Some(system.services.fs.savedata_archive(system.kernel.program_id)),
         // path, media type, then the 64-bit extra data id.
         ARCHIVE_EXTDATA | ARCHIVE_SHARED_EXTDATA => {
             let id = word(4) as u64 | ((word(8) as u64) << 32);
@@ -366,14 +575,18 @@ fn make_play_coins(archive: &HostArchive) -> Result<(), ResultCode> {
     std::fs::write(file, coins).map_err(|_| errors::FS_NOT_FORMATTED)
 }
 
-/// the writable archive an archive handle refers to.
-fn archive_of(system: &System, handle: u64) -> Result<HostArchive, ResultCode> {
+fn archive_entry(system: &System, handle: u64) -> Result<(u32, HostArchive), ResultCode> {
     match system.services.fs.archives.get(&handle) {
-        Some(OpenArchive { host: Some(host), .. }) => Ok(host.clone()),
+        Some(OpenArchive { id, host: Some(host), .. }) => Ok((*id, host.clone())),
         // read-only archives have nowhere to put anything.
         Some(_) => Err(errors::FS_UNEXPECTED_FILE_OR_DIRECTORY),
         None => Err(errors::FS_ARCHIVE_NOT_MOUNTED),
     }
+}
+
+/// the writable archive an archive handle refers to.
+fn archive_of(system: &System, handle: u64) -> Result<HostArchive, ResultCode> {
+    archive_entry(system, handle).map(|(_, host)| host)
 }
 
 fn user_command(system: &mut System, buffer: &CommandBuffer, header: Header) -> bool {
@@ -396,7 +609,10 @@ fn user_command(system: &mut System, buffer: &CommandBuffer, header: Header) -> 
             let open = system.services.fs.archives.get(&archive).cloned();
 
             let result = match open {
-                Some(OpenArchive { host: Some(host), .. }) => {
+                Some(OpenArchive { id, host: Some(host), .. }) => {
+                    if id == ARCHIVE_SAVEDATA {
+                        system.services.fs.savedata_format_path = Some(host.format_path());
+                    }
                     open_host_file(system, &host, path_type, path_size, path_ptr, flags)
                 }
                 Some(open) => {
@@ -424,6 +640,9 @@ fn user_command(system: &mut System, buffer: &CommandBuffer, header: Header) -> 
             let archive_path = path_bytes(system, archive_path_size, archive_path_ptr);
             let result = if host_archive_for(system, archive_id, &archive_path).is_some() {
                 open_host_archive(system, archive_id, &archive_path).and_then(|host| {
+                    if archive_id == ARCHIVE_SAVEDATA {
+                        system.services.fs.savedata_format_path = Some(host.format_path());
+                    }
                     open_host_file(system, &host, file_path_type, file_path_size, file_path_ptr, flags)
                 })
             } else {
@@ -447,9 +666,24 @@ fn user_command(system: &mut System, buffer: &CommandBuffer, header: Header) -> 
             let path_size = buffer.get(&mut system.memory, 5);
             let path_ptr = buffer.get(&mut system.memory, 7);
             let path = decode_path(system, path_type, path_size, path_ptr);
-            let result = archive_of(system, archive).and_then(|host| match command {
-                0x0804 => host.delete_file(&path),
-                _ => host.delete_directory(&path, command == 0x0807),
+            let result = archive_entry(system, archive).and_then(|(id, host)| {
+                let resolved = host.resolve(&path).ok();
+                let res = match command {
+                    0x0804 => host.delete_file(&path),
+                    _ => host.delete_directory(&path, command == 0x0807),
+                };
+                if res.is_ok()
+                    && (id == ARCHIVE_SAVEDATA
+                        || resolved
+                            .as_deref()
+                            .is_some_and(|p| system.services.fs.is_active_savedata_path(p)))
+                {
+                    system
+                        .services
+                        .fs
+                        .mark_savedata_dirty(if command == 0x0804 { resolved } else { None });
+                }
+                res
             });
             log::debug!("fs: delete '{path}' (command 0x{command:04X}) -> {result:?}");
             reply_result(system, buffer, command, result);
@@ -463,19 +697,40 @@ fn user_command(system: &mut System, buffer: &CommandBuffer, header: Header) -> 
             let source_archive = read_u64(system, buffer, 2);
             let source_type = buffer.get(&mut system.memory, 4);
             let source_size = buffer.get(&mut system.memory, 5);
+            let dest_archive = read_u64(system, buffer, 6);
             let dest_type = buffer.get(&mut system.memory, 8);
             let dest_size = buffer.get(&mut system.memory, 9);
             let source_ptr = buffer.get(&mut system.memory, 11);
             let dest_ptr = buffer.get(&mut system.memory, 13);
             let source = decode_path(system, source_type, source_size, source_ptr);
             let dest = decode_path(system, dest_type, dest_size, dest_ptr);
+            let dest_is_savedata = system
+                .services
+                .fs
+                .archives
+                .get(&dest_archive)
+                .is_some_and(|a| a.id == ARCHIVE_SAVEDATA);
             // renames only ever happen within one archive.
-            let result = archive_of(system, source_archive).and_then(|host| {
-                if command == 0x0805 {
+            let result = archive_entry(system, source_archive).and_then(|(id, host)| {
+                let resolved_dest = host.resolve(&dest).ok();
+                let res = if command == 0x0805 {
                     host.rename_file(&source, &dest)
                 } else {
                     host.rename_directory(&source, &dest)
+                };
+                if res.is_ok()
+                    && (id == ARCHIVE_SAVEDATA
+                        || dest_is_savedata
+                        || resolved_dest
+                            .as_deref()
+                            .is_some_and(|p| system.services.fs.is_active_savedata_path(p)))
+                {
+                    system
+                        .services
+                        .fs
+                        .mark_savedata_dirty(if command == 0x0805 { resolved_dest } else { None });
                 }
+                res
             });
             log::debug!("fs: rename '{source}' -> '{dest}' -> {result:?}");
             reply_result(system, buffer, command, result);
@@ -491,7 +746,19 @@ fn user_command(system: &mut System, buffer: &CommandBuffer, header: Header) -> 
             let size = read_u64(system, buffer, 7);
             let path_ptr = buffer.get(&mut system.memory, 10);
             let path = decode_path(system, path_type, path_size, path_ptr);
-            let result = archive_of(system, archive).and_then(|host| host.create_file(&path, size));
+            let result = archive_entry(system, archive).and_then(|(id, host)| {
+                let resolved = host.resolve(&path).ok();
+                let res = host.create_file(&path, size);
+                if res.is_ok()
+                    && (id == ARCHIVE_SAVEDATA
+                        || resolved
+                            .as_deref()
+                            .is_some_and(|p| system.services.fs.is_active_savedata_path(p)))
+                {
+                    system.services.fs.mark_savedata_dirty(resolved);
+                }
+                res
+            });
             log::debug!("fs: create file '{path}' of 0x{size:X} bytes -> {result:?}");
             reply_result(system, buffer, command, result);
             true
@@ -505,7 +772,19 @@ fn user_command(system: &mut System, buffer: &CommandBuffer, header: Header) -> 
             let path_size = buffer.get(&mut system.memory, 5);
             let path_ptr = buffer.get(&mut system.memory, 8);
             let path = decode_path(system, path_type, path_size, path_ptr);
-            let result = archive_of(system, archive).and_then(|host| host.create_directory(&path));
+            let result = archive_entry(system, archive).and_then(|(id, host)| {
+                let resolved = host.resolve(&path).ok();
+                let res = host.create_directory(&path);
+                if res.is_ok()
+                    && (id == ARCHIVE_SAVEDATA
+                        || resolved
+                            .as_deref()
+                            .is_some_and(|p| system.services.fs.is_active_savedata_path(p)))
+                {
+                    system.services.fs.mark_savedata_dirty(None);
+                }
+                res
+            });
             log::debug!("fs: create directory '{path}' -> {result:?}");
             reply_result(system, buffer, command, result);
             true
@@ -518,13 +797,18 @@ fn user_command(system: &mut System, buffer: &CommandBuffer, header: Header) -> 
             let path_size = buffer.get(&mut system.memory, 4);
             let path_ptr = buffer.get(&mut system.memory, 6);
             let path = decode_path(system, path_type, path_size, path_ptr);
-            match archive_of(system, archive).and_then(|host| host.list(&path)) {
-                Ok(entries) => {
+            match archive_of(system, archive).and_then(|host| {
+                let host_path = host.resolve(&path)?;
+                let entries = host.list(&path)?;
+                Ok((host_path, entries))
+            }) {
+                Ok((host_path, entries)) => {
                     log::debug!("fs: opened directory '{path}' ({} entries)", entries.len());
-                    let id = system
-                        .services
-                        .fs
-                        .add_directory(OpenDirectory { entries, cursor: 0 });
+                    let id = system.services.fs.add_directory(OpenDirectory {
+                        entries,
+                        cursor: 0,
+                        host_path: Some(host_path),
+                    });
                     let handle = make_session(system, "FSDirectory", id);
                     buffer.reply_with_handle(&mut system.memory, command, handle);
                 }
@@ -560,6 +844,11 @@ fn user_command(system: &mut System, buffer: &CommandBuffer, header: Header) -> 
             } else {
                 None
             };
+            if archive_id == ARCHIVE_SAVEDATA {
+                if let Some(ref host) = host {
+                    system.services.fs.savedata_format_path = Some(host.format_path());
+                }
+            }
             let handle = system.services.fs.add_archive(OpenArchive {
                 id: archive_id,
                 ncch_path,
@@ -574,12 +863,28 @@ fn user_command(system: &mut System, buffer: &CommandBuffer, header: Header) -> 
         }
 
         // ControlArchive(archive handle, action, input size, output size,
-        //   <input>, <output>). The one action titles use commits save
-        //   data, which host files do on every write anyway.
+        //   <input>, <output>).
         0x080D => {
+            let archive = read_u64(system, buffer, 1);
+            let action = buffer.get(&mut system.memory, 3);
             let descriptors: Vec<u32> = (6..10).map(|i| buffer.get(&mut system.memory, i)).collect();
+            let mut result_code = 0u32;
+            if action == 0
+                && !system.services.fs.preview
+                && system
+                    .services
+                    .fs
+                    .archives
+                    .get(&archive)
+                    .is_some_and(|a| a.id == ARCHIVE_SAVEDATA)
+                && system.services.fs.savedata_dirty
+            {
+                if let Err(code) = system.services.fs.commit_dirty_savedata() {
+                    result_code = code.0;
+                }
+            }
             buffer.set(&mut system.memory, 0, Header::new(command, 1, 4).0);
-            buffer.set(&mut system.memory, 1, 0);
+            buffer.set(&mut system.memory, 1, result_code);
             for (i, word) in descriptors.into_iter().enumerate() {
                 buffer.set(&mut system.memory, 2 + i as u32, word);
             }
@@ -603,8 +908,13 @@ fn user_command(system: &mut System, buffer: &CommandBuffer, header: Header) -> 
                 files: buffer.get(&mut system.memory, 3),
                 duplicate_data: buffer.get(&mut system.memory, 6) & 0xFF != 0,
             };
-            let archive = HostArchive::save_data(&system.services.fs.user_dir, system.kernel.program_id);
+            let archive = system.services.fs.savedata_archive(system.kernel.program_id);
             let result = archive.format(info);
+            if result.is_ok() {
+                system.services.fs.savedata_format_path = Some(archive.format_path());
+                system.services.fs.savedata_dirty_paths.clear();
+                system.services.fs.savedata_dirty = true;
+            }
             reply_result(system, buffer, command, result);
             true
         }
@@ -624,7 +934,15 @@ fn user_command(system: &mut System, buffer: &CommandBuffer, header: Header) -> 
             let path_ptr = buffer.get(&mut system.memory, 11);
             let path = path_bytes(system, path_size, path_ptr);
             let result = match host_archive_for(system, archive_id, &path) {
-                Some(archive) if archive_id == ARCHIVE_SAVEDATA => archive.format(info),
+                Some(archive) if archive_id == ARCHIVE_SAVEDATA => {
+                    let res = archive.format(info);
+                    if res.is_ok() {
+                        system.services.fs.savedata_format_path = Some(archive.format_path());
+                        system.services.fs.savedata_dirty_paths.clear();
+                        system.services.fs.savedata_dirty = true;
+                    }
+                    res
+                }
                 _ => Err(errors::FS_INVALID_PATH),
             };
             log::debug!("fs: format archive 0x{archive_id:08X} with {info:?} -> {result:?}");
@@ -849,19 +1167,27 @@ fn file_command(
             let size = buffer.get(&mut system.memory, 3);
             let source = buffer.get(&mut system.memory, 6);
 
-            let written = match backing {
+            let (result_code, written) = match backing {
                 Some(FileBacking::Host(path)) => {
                     let mut data = vec![0u8; size as usize];
                     system.memory.read_bytes(source, &mut data);
-                    host_archive::write_at(&path, offset, &data) as u32
+                    match host_archive::write_at_checked(&path, offset, &data) {
+                        Ok(n) => {
+                            if system.services.fs.is_active_savedata_path(&path) {
+                                system.services.fs.mark_savedata_dirty(Some(path));
+                            }
+                            (0, n as u32)
+                        }
+                        Err(code) => (code.0, 0),
+                    }
                 }
                 // anything else is read-only, the ROM image and the
                 // generated system archives have nowhere to put writes.
-                _ => 0,
+                _ => (0, 0),
             };
 
             buffer.set(&mut system.memory, 0, Header::new(command, 2, 2).0);
-            buffer.set(&mut system.memory, 1, 0);
+            buffer.set(&mut system.memory, 1, result_code);
             buffer.set(&mut system.memory, 2, written);
             buffer.set(&mut system.memory, 3, (size << 4) | 0xA);
             buffer.set(&mut system.memory, 4, source);
@@ -881,7 +1207,13 @@ fn file_command(
         0x0805 => {
             let size = read_u64(system, buffer, 1);
             let result = match backing {
-                Some(FileBacking::Host(path)) => host_archive::set_size(&path, size),
+                Some(FileBacking::Host(path)) => {
+                    let res = host_archive::set_size(&path, size);
+                    if res.is_ok() && system.services.fs.is_active_savedata_path(&path) {
+                        system.services.fs.mark_savedata_dirty(Some(path));
+                    }
+                    res
+                }
                 _ => Ok(()),
             };
             reply_result(system, buffer, command, result);
@@ -894,12 +1226,47 @@ fn file_command(
         }
         // close
         0x0808 => {
-            system.services.fs.files.remove(&file_id);
-            buffer.reply(&mut system.memory, command, &[]);
+            let remaining = match system.services.fs.link_counts.get_mut(&file_id) {
+                Some(count) if *count > 1 => {
+                    *count -= 1;
+                    *count
+                }
+                _ => {
+                    system.services.fs.link_counts.remove(&file_id);
+                    0
+                }
+            };
+            let mut result = Ok(());
+            if remaining == 0 {
+                if let Some(removed) = system.services.fs.files.remove(&file_id) {
+                    if let FileBacking::Host(path) = removed.backing {
+                        if system.services.fs.is_savedata_handle_path(&path)
+                            && !system.services.fs.preview
+                            && system.services.fs.savedata_dirty
+                            && system.services.fs.open_savedata_file_handles() == 0
+                        {
+                            result = system.services.fs.commit_dirty_savedata().map(|_| ());
+                        }
+                    }
+                }
+            }
+            reply_result(system, buffer, command, result);
             true
         }
-        // SetAttributes / Flush / SetPriority, host writes are already durable.
-        0x0807 | 0x0809 | 0x080A => {
+        // Flush
+        0x0809 => {
+            let result = match backing {
+                Some(FileBacking::Host(path)) => host_archive::fsync_file(&path).map_err(|error| {
+                    log::error!("fs: flush {path:?} failed: {error}");
+                    host_archive::io_error_code(&error)
+                }),
+                _ => Ok(()),
+            };
+            reply_result(system, buffer, command, result);
+            true
+        }
+        // SetAttributes / SetPriority
+        0x0807 | 0x080A => {
             buffer.reply(&mut system.memory, command, &[]);
             true
         }
@@ -910,6 +1277,11 @@ fn file_command(
         }
         // OpenLinkFile, hand back another session onto the same file.
         0x080C => {
+            if !system.services.fs.files.contains_key(&file_id) {
+                buffer.reply_error(&mut system.memory, command, errors::INVALID_HANDLE.0);
+                return true;
+            }
+            *system.services.fs.link_counts.entry(file_id).or_insert(1) += 1;
             let handle = make_session(system, "FSFile", file_id);
             buffer.reply_with_handle(&mut system.memory, command, handle);
             true
@@ -1263,3 +1635,231 @@ fn decode_path(system: &mut System, path_type: u32, path_size: u32, path_ptr: u3
 /// kept so the descriptor helper stays in scope for the mapped-buffer replies
 /// above, which build their descriptors by hand.
 pub const _MAPPED_BUFFER_RW: u32 = Descriptor::static_buffer(0, 0);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory::{MemoryRegion, MemoryState, Permission};
+    use crate::services::tests::system_with_thread;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("zakuro-fs-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn map_io(system: &mut System) -> u32 {
+        let page = system.memory.phys.allocate(MemoryRegion::Application, 0x2000).unwrap();
+        let addr = 0x0800_0000;
+        system.memory.map(addr, page.addr, 0x2000, Permission::RW, MemoryState::Private);
+        addr
+    }
+
+    fn dispatch(system: &mut System, buffer: &CommandBuffer, service: &str, subhandle: u32) {
+        let header = buffer.header(&mut system.memory);
+        assert!(handle(system, buffer, header, &Target::service(service.into(), subhandle)));
+    }
+
+    fn open_savedata_archive(system: &mut System, buffer: &CommandBuffer) -> u64 {
+        buffer.set(&mut system.memory, 0, Header::new(0x080C, 3, 2).0);
+        buffer.set(&mut system.memory, 1, ARCHIVE_SAVEDATA);
+        buffer.set(&mut system.memory, 2, PATH_EMPTY);
+        buffer.set(&mut system.memory, 3, 0);
+        buffer.set(&mut system.memory, 4, 0);
+        buffer.set(&mut system.memory, 5, 0);
+        dispatch(system, buffer, "fs:USER", 0);
+        assert_eq!(buffer.get(&mut system.memory, 1), 0);
+        buffer.get(&mut system.memory, 2) as u64 | ((buffer.get(&mut system.memory, 3) as u64) << 32)
+    }
+
+    fn close_archive(system: &mut System, buffer: &CommandBuffer, archive: u64) {
+        buffer.set(&mut system.memory, 0, Header::new(0x080E, 2, 0).0);
+        buffer.set(&mut system.memory, 1, archive as u32);
+        buffer.set(&mut system.memory, 2, (archive >> 32) as u32);
+        dispatch(system, buffer, "fs:USER", 0);
+        assert_eq!(buffer.get(&mut system.memory, 1), 0);
+    }
+
+    fn open_file_in(system: &mut System, buffer: &CommandBuffer, archive: u64, name: &str, name_addr: u32, flags: u32) -> u32 {
+        let mut raw = name.as_bytes().to_vec();
+        raw.push(0);
+        system.memory.write_bytes(name_addr, &raw);
+        buffer.set(&mut system.memory, 0, Header::new(0x0802, 7, 2).0);
+        buffer.set(&mut system.memory, 1, 0);
+        buffer.set(&mut system.memory, 2, archive as u32);
+        buffer.set(&mut system.memory, 3, (archive >> 32) as u32);
+        buffer.set(&mut system.memory, 4, PATH_ASCII);
+        buffer.set(&mut system.memory, 5, raw.len() as u32);
+        buffer.set(&mut system.memory, 6, flags);
+        buffer.set(&mut system.memory, 7, 0);
+        buffer.set(&mut system.memory, 9, name_addr);
+        dispatch(system, buffer, "fs:USER", 0);
+        assert_eq!(buffer.get(&mut system.memory, 1), 0);
+        let session_handle = buffer.get(&mut system.memory, 3);
+        let obj = system.kernel.resolve(session_handle).unwrap();
+        match system.kernel.objects.get(obj) {
+            Some(KObject::ClientSession(session)) => session.subhandle,
+            _ => panic!("expected FSFile session"),
+        }
+    }
+
+    fn write_file(system: &mut System, buffer: &CommandBuffer, file_id: u32, data_addr: u32, data: &[u8]) -> (u32, u32) {
+        system.memory.write_bytes(data_addr, data);
+        buffer.set(&mut system.memory, 0, Header::new(0x0803, 4, 2).0);
+        buffer.set(&mut system.memory, 1, 0);
+        buffer.set(&mut system.memory, 2, 0);
+        buffer.set(&mut system.memory, 3, data.len() as u32);
+        buffer.set(&mut system.memory, 4, 0);
+        buffer.set(&mut system.memory, 6, data_addr);
+        dispatch(system, buffer, "FSFile", file_id);
+        (buffer.get(&mut system.memory, 1), buffer.get(&mut system.memory, 2))
+    }
+
+    #[test]
+    fn override_refused_while_handles_open_and_formats_only_override() {
+        let base = scratch("override");
+        let user = base.join("user");
+        let personal = HostArchive::save_data(&user, 0x0004_0000_000E_C400);
+        personal.format(FormatInfo { total_size: 0x1000, directories: 1, files: 1, duplicate_data: false }).unwrap();
+        let personal_save = personal.open_file("/Save_0.bin", true).unwrap();
+        std::fs::write(&personal_save, b"personal").unwrap();
+
+        let override_dir = base.join("coop/adv1/savedata/00040000000EC400");
+        let (mut system, buffer) = system_with_thread();
+        system.kernel.program_id = 0x0004_0000_000E_C400;
+        system.services.fs.user_dir = user.clone();
+        system.services.fs.set_savedata_override(Some(override_dir.clone())).unwrap();
+
+        buffer.set(&mut system.memory, 0, Header::new(0x080F, 6, 0).0);
+        buffer.set(&mut system.memory, 1, 8);
+        buffer.set(&mut system.memory, 2, 1);
+        buffer.set(&mut system.memory, 3, 4);
+        buffer.set(&mut system.memory, 6, 1);
+        dispatch(&mut system, &buffer, "fs:USER", 0);
+        assert_eq!(buffer.get(&mut system.memory, 1), 0);
+        assert!(override_dir.is_dir());
+        assert_eq!(std::fs::read(&personal_save).unwrap(), b"personal");
+
+        let archive = open_savedata_archive(&mut system, &buffer);
+        assert_eq!(system.services.fs.open_savedata_handles(), 1);
+        assert!(system.services.fs.set_savedata_override(None).is_err());
+
+        let io = map_io(&mut system);
+        let file_id = open_file_in(&mut system, &buffer, archive, "/Save_0.bin", io, OPEN_CREATE);
+        assert_eq!(system.services.fs.open_savedata_handles(), 2);
+
+        buffer.set(&mut system.memory, 0, Header::new(0x080B, 4, 2).0);
+        buffer.set(&mut system.memory, 1, archive as u32);
+        buffer.set(&mut system.memory, 2, (archive >> 32) as u32);
+        buffer.set(&mut system.memory, 3, PATH_ASCII);
+        system.memory.write_bytes(io, b"/\0");
+        buffer.set(&mut system.memory, 4, 2);
+        buffer.set(&mut system.memory, 6, io);
+        dispatch(&mut system, &buffer, "fs:USER", 0);
+        let dir_handle = buffer.get(&mut system.memory, 3);
+        let dir_obj = system.kernel.resolve(dir_handle).unwrap();
+        let dir_id = match system.kernel.objects.get(dir_obj) {
+            Some(KObject::ClientSession(session)) => session.subhandle,
+            _ => panic!("expected FSDirectory session"),
+        };
+        assert_eq!(system.services.fs.open_savedata_handles(), 3);
+
+        close_archive(&mut system, &buffer, archive);
+        assert!(system.services.fs.set_savedata_override(None).is_err());
+
+        buffer.set(&mut system.memory, 0, Header::new(0x0808, 0, 0).0);
+        dispatch(&mut system, &buffer, "FSFile", file_id);
+        assert!(system.services.fs.set_savedata_override(None).is_err());
+
+        buffer.set(&mut system.memory, 0, Header::new(0x0802, 0, 0).0);
+        dispatch(&mut system, &buffer, "FSDirectory", dir_id);
+        assert_eq!(system.services.fs.open_savedata_handles(), 0);
+        system.services.fs.set_savedata_override(None).unwrap();
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn control_archive_and_last_close_commit_dirty_savedata() {
+        let base = scratch("commit");
+        let override_dir = base.join("adv/savedata/00040000000EC400");
+        HostArchive::at(&override_dir).format(FormatInfo::default()).unwrap();
+
+        let (mut system, buffer) = system_with_thread();
+        system.kernel.program_id = 0x0004_0000_000E_C400;
+        system.services.fs.set_savedata_override(Some(override_dir.clone())).unwrap();
+        let io = map_io(&mut system);
+        let archive = open_savedata_archive(&mut system, &buffer);
+        let file_id = open_file_in(&mut system, &buffer, archive, "/Save_0.bin", io, OPEN_CREATE);
+
+        let (code, written) = write_file(&mut system, &buffer, file_id, io + 0x100, b"hello");
+        assert_eq!((code, written), (0, 5));
+        assert!(system.services.fs.has_dirty_savedata());
+        assert_eq!(system.services.fs.savedata_revision(), 0);
+
+        buffer.set(&mut system.memory, 0, Header::new(0x080D, 4, 4).0);
+        buffer.set(&mut system.memory, 1, archive as u32);
+        buffer.set(&mut system.memory, 2, (archive >> 32) as u32);
+        buffer.set(&mut system.memory, 3, 0);
+        dispatch(&mut system, &buffer, "fs:USER", 0);
+        assert_eq!(buffer.get(&mut system.memory, 1), 0);
+        assert!(!system.services.fs.has_dirty_savedata());
+        assert_eq!(system.services.fs.savedata_revision(), 1);
+        assert_eq!(system.services.fs.take_savedata_commit(), Some(1));
+        assert_eq!(system.services.fs.take_savedata_commit(), None);
+
+        let (code, written) = write_file(&mut system, &buffer, file_id, io + 0x100, b"world!");
+        assert_eq!((code, written), (0, 6));
+        assert!(system.services.fs.has_dirty_savedata());
+
+        buffer.set(&mut system.memory, 0, Header::new(0x080C, 0, 0).0);
+        dispatch(&mut system, &buffer, "FSFile", file_id);
+        assert_eq!(buffer.get(&mut system.memory, 1), 0);
+
+        buffer.set(&mut system.memory, 0, Header::new(0x0808, 0, 0).0);
+        dispatch(&mut system, &buffer, "FSFile", file_id);
+        assert!(system.services.fs.files.contains_key(&file_id));
+        assert!(system.services.fs.has_dirty_savedata());
+
+        buffer.set(&mut system.memory, 0, Header::new(0x0808, 0, 0).0);
+        dispatch(&mut system, &buffer, "FSFile", file_id);
+        assert!(!system.services.fs.files.contains_key(&file_id));
+        assert!(!system.services.fs.has_dirty_savedata());
+        assert_eq!(system.services.fs.savedata_revision(), 2);
+        assert_eq!(system.services.fs.take_savedata_commit(), Some(2));
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn write_propagates_host_errors_instead_of_zero() {
+        let base = scratch("write-err");
+        let override_dir = base.join("adv/savedata/00040000000EC400");
+        HostArchive::at(&override_dir).format(FormatInfo::default()).unwrap();
+
+        let (mut system, buffer) = system_with_thread();
+        system.kernel.program_id = 0x0004_0000_000E_C400;
+        system.services.fs.set_savedata_override(Some(override_dir.clone())).unwrap();
+        let io = map_io(&mut system);
+        let archive = open_savedata_archive(&mut system, &buffer);
+        let file_id = open_file_in(&mut system, &buffer, archive, "/Save_0.bin", io, OPEN_CREATE);
+
+        let host_file = override_dir.join("Save_0.bin");
+        let mut perms = std::fs::metadata(&host_file).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&host_file, perms).unwrap();
+
+        let (code, written) = write_file(&mut system, &buffer, file_id, io + 0x100, b"blocked");
+        #[cfg(windows)]
+        assert_ne!(code, 0);
+        #[cfg(windows)]
+        assert_eq!(written, 0);
+        #[cfg(not(windows))]
+        let _ = (code, written);
+
+        let mut perms = std::fs::metadata(&host_file).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        std::fs::set_permissions(&host_file, perms).unwrap();
+        let _ = std::fs::remove_dir_all(base);
+    }
+}

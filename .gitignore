@@ -45,6 +45,9 @@
 *.key
 *.pem
 *.pfx
+eos-*.dat
+*.cms
+ALBW-Internet-test-Windows-x64.zip*
 *.env
 .env.*
 settings.toml

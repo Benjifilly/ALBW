@@ -28,6 +28,9 @@ flowchart LR
 | Menus and presentation | [Menus](../crates/zakuro/src/menus.rs), [theme](../crates/zakuro/src/theme.rs), [wardrobe](../crates/zakuro/src/theme/inventory.rs) |
 | Outfits, companion names and map | [Dyes](../crates/zakuro/src/albw_dye.rs), [camera](../crates/zakuro/src/albw_cam.rs), [map](../crates/zakuro/src/albw_map.rs) |
 | Player state and progression | [Lives](../crates/zakuro/src/albw_life.rs), [progression](../crates/zakuro/src/albw_prog.rs), [world](../crates/zakuro/src/albw_world.rs) |
+| Adventures and saves | [Host and guest lifecycle](../crates/zakuro/src/albw_adventure.rs), [save redirection](../crates/zakuro-core/src/services/fs.rs), [state scope](../crates/zakuro-core/src/state/mod.rs) |
+| Shared resources | [Wallet](../crates/zakuro/src/albw_wallet.rs), [Ravio](../crates/zakuro/src/albw_ravio.rs), [keys and donations](../crates/zakuro/src/albw_resources.rs) |
+| Networking | [LAN](../crates/zakuro-core/src/room.rs), [optional Internet session](../crates/zakuro-core/src/room/online/session.rs) |
 | Runtime | [CPU](../crates/zakuro-cpu/), [GPU](../crates/zakuro-gpu/), [services](../crates/zakuro-core/), [filesystem](../crates/zakuro-fs/) |
 | Native hooks | [EUR entry points](../overrides/albw_hooks.c), [override format](../crates/recomp3ds/docs/overrides.md) |
 | Test automation | [Playtest server](../crates/zakuro/src/playtest.rs), [Python client](../scripts/playtest.py) |

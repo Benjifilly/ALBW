@@ -2,8 +2,17 @@
 
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
-use zakuro_common::result::{errors, ResultCode};
+use zakuro_common::result::{errors, Level, Module, ResultCode, Summary};
+
+const FS_OUT_OF_SPACE: ResultCode =
+    ResultCode::new(Level::Permanent, Summary::OutOfResource, Module::Fs, 210);
+const FS_ACCESS_DENIED: ResultCode =
+    ResultCode::new(Level::Permanent, Summary::NotSupported, Module::Fs, 220);
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// how an archive was formatted, which is what GetFormatInfo reports.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -15,7 +24,7 @@ pub struct FormatInfo {
 }
 
 impl FormatInfo {
-    fn encode(self) -> [u8; 16] {
+    pub fn encode(self) -> [u8; 16] {
         let mut out = [0u8; 16];
         out[0..4].copy_from_slice(&self.total_size.to_le_bytes());
         out[4..8].copy_from_slice(&self.directories.to_le_bytes());
@@ -24,7 +33,7 @@ impl FormatInfo {
         out
     }
 
-    fn decode(data: &[u8]) -> Option<FormatInfo> {
+    pub fn decode(data: &[u8]) -> Option<FormatInfo> {
         let word = |i: usize| Some(u32::from_le_bytes(data.get(i..i + 4)?.try_into().ok()?));
         Some(FormatInfo {
             total_size: word(0)?,
@@ -53,6 +62,10 @@ pub struct HostArchive {
 impl HostArchive {
     pub fn at(root: impl Into<PathBuf>) -> HostArchive {
         HostArchive { root: root.into() }
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
     }
 
     /// the running title's own save data.
@@ -110,7 +123,7 @@ impl HostArchive {
         Some(FormatInfo::decode(&data).unwrap_or_default())
     }
 
-    fn format_path(&self) -> PathBuf {
+    pub fn format_path(&self) -> PathBuf {
         let mut name = self.root.clone().into_os_string();
         name.push(".format");
         PathBuf::from(name)
@@ -124,7 +137,22 @@ impl HostArchive {
             match part {
                 "" | "." => {}
                 ".." => return Err(errors::FS_INVALID_PATH),
-                name => host.push(name),
+                name => {
+                    if name.contains('\0')
+                        || name.contains(':')
+                        || name.ends_with('.')
+                        || name.ends_with(' ')
+                        || is_windows_reserved_name(name)
+                    {
+                        return Err(errors::FS_INVALID_PATH);
+                    }
+                    host.push(name);
+                    if let Ok(meta) = std::fs::symlink_metadata(&host) {
+                        if is_reparse_or_symlink(&meta) {
+                            return Err(errors::FS_INVALID_PATH);
+                        }
+                    }
+                }
             }
         }
         Ok(host)
@@ -264,7 +292,7 @@ pub fn read_at(path: &Path, offset: u64, buffer: &mut [u8]) -> usize {
 }
 
 /// writes data at offset, growing the file if needed.
-pub fn write_at(path: &Path, offset: u64, data: &[u8]) -> usize {
+pub fn write_at_checked(path: &Path, offset: u64, data: &[u8]) -> Result<usize, ResultCode> {
     let result = std::fs::OpenOptions::new()
         .write(true)
         .open(path)
@@ -273,12 +301,91 @@ pub fn write_at(path: &Path, offset: u64, data: &[u8]) -> usize {
             file.write_all(data)
         });
     match result {
-        Ok(()) => data.len(),
+        Ok(()) => Ok(data.len()),
         Err(error) => {
             log::error!("fs: writing {path:?} failed: {error}");
-            0
+            Err(io_error_code(&error))
         }
     }
+}
+
+/// writes data at offset, growing the file if needed.
+pub fn write_at(path: &Path, offset: u64, data: &[u8]) -> usize {
+    write_at_checked(path, offset, data).unwrap_or(0)
+}
+
+pub fn write_file_atomic(path: &Path, data: &[u8]) -> Result<(), std::io::Error> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".tmp.{}.{seq}", std::process::id()));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)?;
+    let write_res = (|| -> std::io::Result<()> {
+        file.write_all(data)?;
+        file.sync_all()
+    })();
+    drop(file);
+    if let Err(error) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(error);
+    }
+    let mut last_err = None;
+    for attempt in 0..=5u64 {
+        match std::fs::rename(&tmp, path) {
+            Ok(()) => {
+                #[cfg(unix)]
+                if let Ok(dir) = std::fs::File::open(parent) {
+                    let _ = dir.sync_all();
+                }
+                return Ok(());
+            }
+            Err(error) if is_retryable_rename_error(&error) && attempt < 5 => {
+                last_err = Some(error);
+                std::thread::sleep(Duration::from_millis(5 * (attempt + 1)));
+            }
+            Err(error) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(error);
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&tmp);
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("atomic rename failed")))
+}
+
+pub fn fsync_file(path: &Path) -> Result<(), std::io::Error> {
+    let file = match std::fs::OpenOptions::new().read(true).write(true).open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            std::fs::File::open(path)?
+        }
+        Err(error) => return Err(error),
+    };
+    file.sync_all()
+}
+
+pub fn lz4_compress(data: &[u8]) -> Vec<u8> {
+    lz4_flex::compress_prepend_size(data)
+}
+
+pub fn lz4_decompress_bounded(data: &[u8], max_out: usize) -> Result<Vec<u8>, &'static str> {
+    if data.len() < 4 {
+        return Err("truncated lz4 header");
+    }
+    let declared = u32::from_le_bytes([data[0], data[1], data[2], data[3]]) as usize;
+    if declared > max_out {
+        return Err("lz4 payload exceeds limit");
+    }
+    let out = lz4_flex::decompress_size_prepended(data).map_err(|_| "corrupt lz4 payload")?;
+    if out.len() > max_out {
+        return Err("lz4 output exceeds limit");
+    }
+    Ok(out)
 }
 
 pub fn size_of(path: &Path) -> u64 {
@@ -293,9 +400,84 @@ pub fn set_size(path: &Path, size: u64) -> Result<(), ResultCode> {
         .map_err(io_error)
 }
 
+pub(crate) fn io_error_code(error: &std::io::Error) -> ResultCode {
+    if matches!(error.kind(), std::io::ErrorKind::StorageFull) {
+        return FS_OUT_OF_SPACE;
+    }
+    #[cfg(windows)]
+    if matches!(error.raw_os_error(), Some(112) | Some(39)) {
+        return FS_OUT_OF_SPACE;
+    }
+    #[cfg(unix)]
+    if matches!(error.raw_os_error(), Some(28)) {
+        return FS_OUT_OF_SPACE;
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if matches!(error.raw_os_error(), Some(122)) {
+        return FS_OUT_OF_SPACE;
+    }
+    #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+    if matches!(error.raw_os_error(), Some(69)) {
+        return FS_OUT_OF_SPACE;
+    }
+    #[cfg(unix)]
+    if matches!(error.raw_os_error(), Some(30)) {
+        return FS_ACCESS_DENIED;
+    }
+    match error.kind() {
+        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem => {
+            FS_ACCESS_DENIED
+        }
+        std::io::ErrorKind::NotFound => errors::FS_FILE_NOT_FOUND,
+        _ => errors::FS_NOT_IMPLEMENTED,
+    }
+}
+
+fn is_retryable_rename_error(error: &std::io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        matches!(error.raw_os_error(), Some(5) | Some(32) | Some(33))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = error;
+        false
+    }
+}
+
+fn is_windows_reserved_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
+    stem.eq_ignore_ascii_case("CON")
+        || stem.eq_ignore_ascii_case("PRN")
+        || stem.eq_ignore_ascii_case("AUX")
+        || stem.eq_ignore_ascii_case("NUL")
+        || is_numbered_device(stem, "COM")
+        || is_numbered_device(stem, "LPT")
+}
+
+fn is_numbered_device(stem: &str, prefix: &str) -> bool {
+    stem.len() == prefix.len() + 1
+        && stem[..prefix.len()].eq_ignore_ascii_case(prefix)
+        && matches!(stem.as_bytes()[prefix.len()], b'1'..=b'9')
+}
+
+fn is_reparse_or_symlink(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x0400 != 0 {
+            return true;
+        }
+    }
+    false
+}
+
 fn io_error(error: std::io::Error) -> ResultCode {
     log::error!("fs: host filesystem error: {error}");
-    errors::FS_NOT_IMPLEMENTED
+    io_error_code(&error)
 }
 
 #[cfg(test)]
@@ -358,5 +540,93 @@ mod tests {
     fn paths_cannot_escape_the_archive() {
         let archive = HostArchive::at("/tmp/zakuro-never-created");
         assert_eq!(archive.resolve("/../etc/passwd"), Err(errors::FS_INVALID_PATH));
+        assert_eq!(archive.resolve("Save_0.bin:ads"), Err(errors::FS_INVALID_PATH));
+        assert_eq!(archive.resolve("C:/Windows/win.ini"), Err(errors::FS_INVALID_PATH));
+        assert_eq!(archive.resolve("bad\0name"), Err(errors::FS_INVALID_PATH));
+        assert_eq!(archive.resolve("trailing."), Err(errors::FS_INVALID_PATH));
+        assert_eq!(archive.resolve("trailing "), Err(errors::FS_INVALID_PATH));
+        assert_eq!(archive.resolve("dir/trailing./file"), Err(errors::FS_INVALID_PATH));
+        assert_eq!(archive.resolve("NUL"), Err(errors::FS_INVALID_PATH));
+        assert_eq!(archive.resolve("con.txt"), Err(errors::FS_INVALID_PATH));
+        assert_eq!(archive.resolve("COM1"), Err(errors::FS_INVALID_PATH));
+        assert_eq!(archive.resolve("lpt9.bin"), Err(errors::FS_INVALID_PATH));
+        assert!(archive.resolve("/Save_0.bin").is_ok());
+    }
+
+    #[test]
+    fn resolve_rejects_symlinks_below_root() {
+        let base = scratch("symlink");
+        let root = base.join("root");
+        let outside = base.join("outside.bin");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(&outside, b"secret").unwrap();
+        let link = root.join("escape.bin");
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&outside, &link).is_ok();
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&outside, &link).is_ok();
+        #[cfg(not(any(windows, unix)))]
+        let linked = false;
+        if linked {
+            let archive = HostArchive::at(&root);
+            assert_eq!(archive.resolve("/escape.bin"), Err(errors::FS_INVALID_PATH));
+        }
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn atomic_write_round_trips_and_cleans_up_missing_parent() {
+        let base = scratch("atomic");
+        std::fs::create_dir_all(&base).unwrap();
+        let target = base.join("save.bin");
+        write_file_atomic(&target, b"first").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"first");
+        write_file_atomic(&target, b"second-version").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"second-version");
+        fsync_file(&target).unwrap();
+
+        let missing = base.join("no-such-dir").join("save.bin");
+        assert!(write_file_atomic(&missing, b"nope").is_err());
+        let temps: Vec<_> = std::fs::read_dir(&base)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".tmp."))
+            .collect();
+        assert!(temps.is_empty());
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn write_at_checked_reports_missing_and_read_only_errors() {
+        let base = scratch("write-checked");
+        std::fs::create_dir_all(&base).unwrap();
+        let missing = base.join("missing.bin");
+        assert_eq!(write_at_checked(&missing, 0, b"x"), Err(errors::FS_FILE_NOT_FOUND));
+
+        let file = base.join("ro.bin");
+        std::fs::write(&file, b"abcd").unwrap();
+        let mut perms = std::fs::metadata(&file).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&file, perms).unwrap();
+        #[cfg(windows)]
+        assert_eq!(write_at_checked(&file, 0, b"z"), Err(FS_ACCESS_DENIED));
+        let mut perms = std::fs::metadata(&file).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        std::fs::set_permissions(&file, perms).unwrap();
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn lz4_round_trips_and_rejects_oversized_header() {
+        let payload = b"ALBW shared save payload ".repeat(64);
+        let compressed = lz4_compress(&payload);
+        assert_eq!(lz4_decompress_bounded(&compressed, payload.len()).unwrap(), payload);
+        assert!(lz4_decompress_bounded(&compressed, payload.len() - 1).is_err());
+        assert!(lz4_decompress_bounded(&[1, 2], 1024).is_err());
+
+        let mut bomb = (u32::MAX).to_le_bytes().to_vec();
+        bomb.extend_from_slice(&[0; 16]);
+        assert!(lz4_decompress_bounded(&bomb, 1024 * 1024).is_err());
     }
 }

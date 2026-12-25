@@ -10,6 +10,12 @@ The client accepts a newer `vMAJOR.MINOR.PATCH` tag and the exact Windows ZIP pu
 
 The installer runs after normal exit. Close all local players, wait a few seconds and relaunch. Only the executable, hook sources and distribution documents are replaced. Player settings, saves and mods stay in place. Git checkouts, source builds and playtest instances skip automatic installation.
 
+## Moving to v0.3.0
+
+Back up `user/`, `players/` and `states/` before updating. Keep the entire group on the same release. The host can import a copy of an existing save from **Multiplayer → Adventure → Choose…**. Include `user/coop/` in future backups, as it holds the shared adventures and solo exports.
+
+The stable Windows archive supports LAN and solo play. Keep private Internet tests in their own directory. The standard updater does not replace the optional module.
+
 ## Native updates
 
 Starting with v0.2.2, the first portable window checks for changed co-op hooks when automatic updates are on. It needs one playable EUR game in the library, native execution enabled and a previous local compilation. Wait for the progress bar to finish before starting a co-op session. Menu-only updates leave the installed hooks alone. Initial game compilation still requires **Recompile**. With multiple copies, a custom build or automatic updates off, use **Library → Recompile again** on the desired game.

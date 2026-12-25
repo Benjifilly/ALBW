@@ -20,6 +20,7 @@
 enum { OP_GRASS = 1, OP_SHRUB = 2, OP_POT = 3, OP_ROCK = 4, OP_SPAWN = 5, OP_KILL = 6, OP_STATE = 7, OP_HEAL = 8, OP_GIVE = 9, OP_WALLET = 10 };
 enum { CUT_GRASS = 1, CUT_SHRUB = 2, CUT_HEAL = 3, CUT_ITEM = 4 };
 enum { C_CUT, C_SHRUB, C_SPAWN, C_CONSTRUCT, C_LOTTERY, C_SUPPRESSED, C_DONE, C_FAILED, C_DEATH, C_KILL, C_BOUND, C_CAPTURED };
+enum { WLD_RES_NONE = 0, WLD_RES_APPLIED = 1, WLD_RES_NOT_NOW = 2, WLD_RES_REFUSED = 3, WLD_RES_INTERRUPTED = 4, WLD_RES_IN_PROGRESS = 5 };
 
 #define CMD_SEQ    0x00u
 #define CMD_OP     0x04u
@@ -541,10 +542,14 @@ static uint32_t world_reward(Context *ctx, uint32_t block, uint32_t cmd, uint32_
     case OP_WALLET: {
         int32_t delta = (int32_t)value;
         if (!delta || delta < -9999 || delta > 9999) {
-            return 3u;
+            return WLD_RES_REFUSED;
         }
         uint32_t wallet = player + ALBW_OFF_PLAYER_WALLET;
         uint32_t before = mem_read16(ctx, wallet + 0xF0u);
+        mem_write32(ctx, block + WLD_WALLET_PLAYER, player);
+        mem_write32(ctx, block + WLD_WALLET_BEFORE, before);
+        mem_write32(ctx, block + WLD_WALLET_DELTA, value);
+        mem_write32(ctx, block + WLD_WALLET_IN_FLIGHT, 1u);
         ctx->r[0] = wallet;
         ctx->r[1] = value;
         world_call(ctx, ALBW_FN_WALLET_ADD, ret);
@@ -553,7 +558,8 @@ static uint32_t world_reward(Context *ctx, uint32_t block, uint32_t cmd, uint32_
         }
         uint32_t after = mem_read16(ctx, wallet + 0xF0u);
         mem_write32(ctx, block + WLD_WALLET_APPLIED, mem_read32(ctx, block + WLD_WALLET_APPLIED) + (after - before));
-        return 1u;
+        mem_write32(ctx, block + WLD_WALLET_IN_FLIGHT, 0u);
+        return WLD_RES_APPLIED;
     }
     default:
         return 3u;
@@ -692,15 +698,60 @@ static uint32_t world_run(Context *ctx, uint32_t block, uint32_t cmd, uint32_t r
     }
 }
 
+static void world_reconcile_wallet(Context *ctx, uint32_t block) {
+    if (!mem_read32(ctx, block + WLD_WALLET_IN_FLIGHT)) {
+        return;
+    }
+    uint32_t saved_player = mem_read32(ctx, block + WLD_WALLET_PLAYER);
+    uint32_t before = mem_read32(ctx, block + WLD_WALLET_BEFORE);
+    uint32_t singleton = mem_read32(ctx, ALBW_PTR_PLAYER_SINGLETON);
+    uint32_t cur_player = world_heap(singleton) ? mem_read32(ctx, singleton + ALBW_OFF_PLAYER_FROM_SINGLETON) : 0u;
+    if (world_heap(saved_player) && cur_player == saved_player && before <= 9999u) {
+        uint32_t after = mem_read16(ctx, saved_player + ALBW_OFF_PLAYER_WALLET + 0xF0u);
+        if (after <= 9999u) {
+            mem_write32(ctx, block + WLD_WALLET_APPLIED, mem_read32(ctx, block + WLD_WALLET_APPLIED) + (after - before));
+        }
+    }
+    mem_write32(ctx, block + WLD_WALLET_IN_FLIGHT, 0u);
+}
+
+static void world_count_result(Context *ctx, uint32_t block, uint32_t result) {
+    if (result == WLD_RES_APPLIED) {
+        world_count(ctx, block, C_DONE);
+        return;
+    }
+    world_count(ctx, block, C_FAILED);
+    uint32_t at = result == WLD_RES_NOT_NOW ? WLD_CMD_NOT_NOW
+        : result == WLD_RES_REFUSED ? WLD_CMD_REFUSED
+        : result == WLD_RES_INTERRUPTED ? WLD_CMD_INTERRUPTED
+        : 0u;
+    if (at) {
+        mem_write32(ctx, block + at, mem_read32(ctx, block + at) + 1u);
+    }
+}
+
 /* runs the commands ALBW left, from Player_calc on the game thread */
 void albw_world_frame(Context *ctx) {
     uint32_t block = world_block(ctx);
     if (!block) {
         return;
     }
-    uint32_t hb = world_hb(ctx);
-    if (mem_read32(ctx, block + WLD_REPLAYING) && !world_replaying(ctx, block)) {
-        mem_write32(ctx, block + WLD_REPLAYING, 0u);
+    world_reconcile_wallet(ctx, block);
+    mem_write32(ctx, block + WLD_REPLAYING, 0u);
+    mem_write32(ctx, block + WLD_GIVING, 0u);
+    uint32_t active = mem_read32(ctx, block + WLD_CMD_ACTIVE);
+    if (active != 0u) {
+        uint32_t cmd = block + WLD_CMD_BASE + (active % WLD_CMD_CAP) * WLD_CMD_SIZE;
+        uint32_t written_now = mem_read32(ctx, block + WLD_CMD_WRITTEN);
+        uint32_t done_now = mem_read32(ctx, block + WLD_CMD_DONE);
+        if (mem_read32(ctx, cmd + CMD_SEQ) == active && mem_read32(ctx, cmd + CMD_RESULT) == WLD_RES_IN_PROGRESS) {
+            mem_write32(ctx, cmd + CMD_RESULT, WLD_RES_INTERRUPTED);
+            world_count_result(ctx, block, WLD_RES_INTERRUPTED);
+            if (done_now + 1u == active && (int32_t)(written_now - active) >= 0) {
+                mem_write32(ctx, block + WLD_CMD_DONE, active);
+            }
+        }
+        mem_write32(ctx, block + WLD_CMD_ACTIVE, 0u);
     }
     uint32_t peer_lease = mem_read32(ctx, block + WLD_PEER_LEASE);
     if (peer_lease > 0u) {
@@ -737,21 +788,27 @@ void albw_world_frame(Context *ctx) {
     uint32_t ret = saved[14];
     ctx->budget = WORLD_BUDGET;
     for (uint32_t n = 0u; done != written && n < WORLD_COMMANDS_A_FRAME; n++) {
-        done++;
-        uint32_t cmd = block + WLD_CMD_BASE + (done % WLD_CMD_CAP) * WLD_CMD_SIZE;
-        mem_write32(ctx, block + WLD_CMD_DONE, done);
-        if (mem_read32(ctx, cmd + CMD_SEQ) != done) {
-            world_count(ctx, block, C_FAILED);
+        uint32_t next = done + 1u;
+        uint32_t cmd = block + WLD_CMD_BASE + (next % WLD_CMD_CAP) * WLD_CMD_SIZE;
+        if (mem_read32(ctx, cmd + CMD_SEQ) != next) {
+            done = next;
+            mem_write32(ctx, cmd + CMD_RESULT, WLD_RES_REFUSED);
+            mem_write32(ctx, block + WLD_CMD_DONE, done);
+            world_count_result(ctx, block, WLD_RES_REFUSED);
             continue;
         }
+        mem_write32(ctx, cmd + CMD_RESULT, WLD_RES_IN_PROGRESS);
+        mem_write32(ctx, block + WLD_CMD_ACTIVE, next);
         uint32_t result = world_run(ctx, block, cmd, ret);
         if (ctx->exit) {
             return;
         }
+        mem_write32(ctx, block + WLD_CMD_ACTIVE, 0u);
         mem_write32(ctx, cmd + CMD_RESULT, result);
-        world_count(ctx, block, result == 1u ? C_DONE : C_FAILED);
+        done = next;
+        mem_write32(ctx, block + WLD_CMD_DONE, done);
+        world_count_result(ctx, block, result);
     }
-    (void)hb;
     int32_t used = WORLD_BUDGET - ctx->budget;
     memcpy(ctx->r, saved, sizeof(saved));
     ctx->thumb = thumb;
@@ -908,7 +965,7 @@ RECOMP_OVERRIDE(0x00344810) {
    0x3B at +0xFA, 0x3C at +0xFB, as 0x344810 gives them */
 static void world_part(Context *ctx, uint32_t item) {
     uint32_t block = world_block(ctx);
-    if (block && ctx->r[0]) {
+    if (block && ctx->r[0] && mem_read32(ctx, block + WLD_GIVING) != world_hb(ctx) + 1u) {
         world_note_cut(ctx, block, CUT_ITEM, 0u, 0u, item, 0u, 0u);
     }
 }

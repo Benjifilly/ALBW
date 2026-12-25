@@ -124,6 +124,15 @@ pub enum Command {
         #[serde(default)]
         password: Option<String>,
     },
+    Adventure {
+        action: AdventureAction,
+        #[serde(default)]
+        id: Option<String>,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        slot: Option<u8>,
+    },
     LoadState {
         slot: u8,
     },
@@ -217,9 +226,30 @@ pub enum WaitCondition {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RoomAction {
+    OnlineHost,
+    OnlineJoin,
+    OnlineStatus,
+    OnlineAccept,
+    OnlineRefuse,
     Host,
     Join,
     Leave,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AdventureAction {
+    List,
+    Create,
+    Import,
+    Select,
+    Rename,
+    Duplicate,
+    Delete,
+    ContinueSolo,
+    PlaySoloExport,
+    ReturnToPersonal,
+    Status,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]

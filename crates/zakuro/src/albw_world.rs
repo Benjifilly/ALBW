@@ -12,6 +12,51 @@
 //! address of the game's.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::Mutex;
+
+#[path = "albw_wallet.rs"]
+pub mod wallet;
+
+static EXTERNAL_WALLET_DELTAS: Mutex<Vec<(u32, i32)>> = Mutex::new(Vec::new());
+
+pub fn note_external_wallet_delta(player_ptr: u32, delta: i32) {
+    if player_ptr == 0 || delta == 0 {
+        return;
+    }
+    if let Ok(mut pending) = EXTERNAL_WALLET_DELTAS.lock() {
+        if let Some((_, sum)) = pending.iter_mut().find(|(ptr, _)| *ptr == player_ptr) {
+            *sum = sum.saturating_add(delta);
+        } else {
+            if pending.len() >= 16 {
+                pending.remove(0);
+            }
+            pending.push((player_ptr, delta));
+        }
+    }
+}
+
+pub fn clear_external_wallet_delta(player_ptr: u32) {
+    if player_ptr == 0 {
+        return;
+    }
+    if let Ok(mut pending) = EXTERNAL_WALLET_DELTAS.lock() {
+        pending.retain(|(ptr, _)| *ptr != player_ptr);
+    }
+}
+
+pub(crate) fn take_external_wallet_delta(player_ptr: u32) -> i32 {
+    if player_ptr == 0 {
+        return 0;
+    }
+    let Ok(mut pending) = EXTERNAL_WALLET_DELTAS.lock() else {
+        return 0;
+    };
+    if let Some(pos) = pending.iter().position(|(ptr, _)| *ptr == player_ptr) {
+        pending.swap_remove(pos).1
+    } else {
+        0
+    }
+}
 
 use serde::{Deserialize, Serialize};
 use zakuro_core::room::Mac;
@@ -33,8 +78,16 @@ pub(crate) const WORLD_MAGIC: [u8; 8] = *b"FRESCWLD";
 pub(crate) const WORLD_NAME: &[u8] = b"";
 
 const WLD_COUNTERS: u32 = 0x0010;
+const WLD_WALLET_IN_FLIGHT: u32 = 0x0060;
+const WLD_WALLET_PLAYER: u32 = 0x0064;
+const WLD_WALLET_BEFORE: u32 = 0x0068;
+const WLD_WALLET_DELTA: u32 = 0x006C;
+const WLD_CMD_ACTIVE: u32 = 0x0070;
 const WLD_CMD_WRITTEN: u32 = 0x0080;
 const WLD_CMD_DONE: u32 = 0x0084;
+const WLD_CMD_NOT_NOW: u32 = 0x0088;
+const WLD_CMD_REFUSED: u32 = 0x008C;
+const WLD_CMD_INTERRUPTED: u32 = 0x0090;
 const WLD_CMD_BASE: u32 = 0x0100;
 const WLD_CMD_CAP: u32 = 16;
 const WLD_CMD_SIZE: u32 = 0x80;
@@ -76,6 +129,9 @@ const VTABLE_WATER_STATUE: u32 = 0x006E_3EB8;
 const PUSH_BLOCK_LEASE_FRAMES: u32 = 24;
 const PUSH_BLOCK_LOCAL_LEASE: u32 = 25;
 pub const MAX_PUSH_BLOCKS: usize = 8;
+const _: () = assert!(WLD_WALLET_IN_FLIGHT + 4 == WLD_WALLET_PLAYER && WLD_WALLET_PLAYER + 4 == WLD_WALLET_BEFORE && WLD_WALLET_BEFORE + 4 == WLD_WALLET_DELTA && WLD_WALLET_DELTA + 4 == WLD_CMD_ACTIVE);
+const _: () = assert!(WLD_CMD_ACTIVE + 4 <= WLD_CMD_WRITTEN);
+const _: () = assert!(WLD_CMD_INTERRUPTED + 4 <= WLD_CMD_BASE);
 const _: () = assert!(WLD_PEER_BASE + (WLD_PEER_CAP as u32) * WLD_PEER_STRIDE <= WLD_BLOCKS);
 const _: () = assert!(WLD_BLOCK_BASE + (WLD_BLOCK_CAP as u32) * WLD_BLOCK_STRIDE <= WLD_LIFE_GUARD);
 const _: () = assert!(WLD_LIFE_GUARD + 0x40 <= WORLD_WIPE as u32 && (WORLD_WIPE as u32) <= WORLD_SIZE);
@@ -85,7 +141,17 @@ const CMD_OP: u32 = 0x04;
 const CMD_A: u32 = 0x08;
 const CMD_B: u32 = 0x0C;
 const CMD_C: u32 = 0x10;
+const CMD_RESULT: u32 = 0x18;
 const CMD_DATA: u32 = 0x20;
+
+pub const CMD_RES_NONE: u32 = 0;
+#[allow(dead_code)]
+pub const CMD_RES_APPLIED: u32 = 1;
+pub const CMD_RES_NOT_NOW: u32 = 2;
+pub const CMD_RES_REFUSED: u32 = 3;
+pub const CMD_RES_INTERRUPTED: u32 = 4;
+#[allow(dead_code)]
+pub const CMD_RES_IN_PROGRESS: u32 = 5;
 
 const OP_GRASS: u32 = 1;
 const OP_SHRUB: u32 = 2;
@@ -105,7 +171,7 @@ const CUT_ITEM: u32 = 4;
 /// the items one player gets that the others get too: the monster parts
 /// (tail, horn, guts) and the drop the game gives as item 0x5A. Rupees go
 /// through the shared wallet; equipment and hearts through the shared
-/// progression (albw_prog, with FRESC_PROG=1); keys stay each player's own.
+/// progression (albw_prog, on by default; FRESC_PROG=0 to disable); keys stay each player's own.
 pub const SHARED_ITEMS: [u16; 4] = [0x3A, 0x3B, 0x3C, 0x5A];
 
 /// a prop that is one whole actor with a state machine, in the order the
@@ -489,6 +555,9 @@ pub struct WorldProbe {
     pub push_blocks: usize,
     pub hazards_blocked: u32,
     pub pickups_blocked: u32,
+    pub cmd_not_now: u32,
+    pub cmd_refused: u32,
+    pub cmd_interrupted: u32,
 }
 
 #[derive(Default)]
@@ -515,6 +584,10 @@ pub struct World {
     cuts_seq: u32,
     drops_seq: u32,
     written: u32,
+    cmd_done_seen: u32,
+    cmd_not_now: u32,
+    cmd_refused: u32,
+    cmd_interrupted: u32,
     queue: VecDeque<Command>,
     drops: HashMap<(u32, u32), Tracked>,
     next_tag: u32,
@@ -525,7 +598,12 @@ pub struct World {
     rustle_frames: u32,
     /// the wallet last frame, and the rupees the others' commands had moved.
     wallet_seen: Option<u16>,
+    /// Balance for peer alignment, excluding local Essentials and playtest edits.
+    wallet_shared: u16,
     wallet_applied: u32,
+    wallet_player: u32,
+    external_wallet_delta: i32,
+    observed_external: i32,
     beats: u32,
     /// what the others picked up or spent, for this player wherever he is.
     rewards: VecDeque<Command>,
@@ -539,7 +617,9 @@ impl World {
             self.block = block;
             self.cuts_seq = read_u32(memory, block + WLD_CUTS_HEAD).unwrap_or(0);
             self.drops_seq = read_u32(memory, block + WLD_DROPS_HEAD).unwrap_or(0);
-            self.written = read_u32(memory, block + WLD_CMD_DONE).unwrap_or(0);
+            let done = read_u32(memory, block + WLD_CMD_DONE).unwrap_or(0);
+            self.written = done;
+            self.cmd_done_seen = done;
             let _ = write_u32(memory, block + WLD_CMD_WRITTEN, self.written);
             self.queue.clear();
             self.drops.clear();
@@ -567,6 +647,9 @@ impl World {
             push_blocks: self.push_blocks.len(),
             hazards_blocked: self.hazards_blocked,
             pickups_blocked: self.pickups_blocked,
+            cmd_not_now: self.cmd_not_now,
+            cmd_refused: self.cmd_refused,
+            cmd_interrupted: self.cmd_interrupted,
         }
     }
 
@@ -598,13 +681,45 @@ impl World {
         }
     }
 
+    #[allow(dead_code)]
+    pub fn absorb_external_wallet_delta(&mut self, delta: i32) {
+        self.external_wallet_delta = self.external_wallet_delta.saturating_add(delta);
+    }
+
+    pub fn reset_wallet_baseline(&mut self) {
+        if self.wallet_player != 0 {
+            clear_external_wallet_delta(self.wallet_player);
+        }
+        self.wallet_seen = None;
+        self.wallet_shared = 0;
+        self.wallet_applied = 0;
+        self.wallet_player = 0;
+        self.external_wallet_delta = 0;
+        self.observed_external = 0;
+        self.beats = 0;
+    }
+
+    fn take_external_for(&mut self, player_ptr: u32) -> i32 {
+        let mut total = self.external_wallet_delta;
+        self.external_wallet_delta = 0;
+        total = total.saturating_add(take_external_wallet_delta(player_ptr));
+        if self.wallet_player != 0 && self.wallet_player != player_ptr {
+            total = total.saturating_add(take_external_wallet_delta(self.wallet_player));
+        }
+        total
+    }
+
     /// a new game, or the room left: what was known of the world goes.
     pub fn forget(&mut self) {
         self.block = 0;
+        self.cmd_done_seen = 0;
+        self.cmd_not_now = 0;
+        self.cmd_refused = 0;
+        self.cmd_interrupted = 0;
         self.leave_room();
         self.walkers.clear();
         self.rewards.clear();
-        self.wallet_seen = None;
+        self.reset_wallet_baseline();
     }
 
     /// the rupees gained or spent here since last frame, those the others'
@@ -614,17 +729,28 @@ impl World {
         let applied = read_u32(memory, self.block + WLD_WALLET_APPLIED).unwrap_or(0);
         let reloaded = snap.hook_beats < self.beats;
         self.beats = snap.hook_beats;
+        let external = self.take_external_for(snap.player_ptr);
+        self.observed_external = external;
         if let (Some(seen), false) = (self.wallet_seen, reloaded) {
-            let local = snap.rupees as i32 - seen as i32 - applied.wrapping_sub(self.wallet_applied) as i32;
+            // Both native spending and peer rewards count towards the next
+            // joiner's balance. Only the former needs broadcasting as a delta.
+            let change = i64::from(snap.rupees) - i64::from(seen) - i64::from(external);
+            self.wallet_shared = (i64::from(self.wallet_shared) + change).clamp(0, 9999) as u16;
+            let local = change - i64::from(applied.wrapping_sub(self.wallet_applied) as i32);
             if local != 0 && local.abs() <= 9999 {
                 if self.trace {
                     log::info!("world: wallet {seen} -> {}, {local:+} here", snap.rupees);
                 }
-                out.push(WorldChange::Wallet { delta: local });
+                out.push(WorldChange::Wallet { delta: local as i32 });
             }
+        } else {
+            self.wallet_shared = snap.rupees;
         }
         self.wallet_seen = Some(snap.rupees);
         self.wallet_applied = applied;
+        if snap.player_ptr != 0 {
+            self.wallet_player = snap.player_ptr;
+        }
     }
 
     /// what the others picked up or spent, given to this player wherever he
@@ -645,15 +771,28 @@ impl World {
         if self.trace {
             log::info!("world: given {change:?} the other got");
         }
+        if command.op == OP_WALLET && self.rewards.len() >= 256 {
+            let incoming = command.a as i32;
+            if let Some(existing) = self.rewards.iter_mut().find(|c| {
+                c.op == OP_WALLET
+                    && (c.a as i32).signum() == incoming.signum()
+                    && (c.a as i32).saturating_add(incoming).abs() <= 9999
+            }) {
+                existing.a = ((existing.a as i32) + incoming) as u32;
+                return;
+            }
+        }
         self.rewards.push_back(command);
         while self.rewards.len() > 256 {
-            self.rewards.pop_front();
+            if let Some(dropped) = self.rewards.pop_front() {
+                log::warn!("world: rewards queue overflow, dropping op {}", dropped.op);
+            }
         }
     }
 
-    /// the wallet as it stands, none without a Link in play.
+    /// What a peer should align to, none without a Link in play.
     pub fn wallet(&self) -> Option<u16> {
-        self.wallet_seen
+        self.wallet_seen.map(|_| self.wallet_shared)
     }
 
     pub fn drop_origin(&self, handle: u32) -> Option<(u32, u32)> {
@@ -661,6 +800,34 @@ impl World {
             return None;
         }
         self.drops.iter().find(|(_, t)| t.handle == handle && !t.gone).map(|(&origin, _)| origin)
+    }
+
+    pub fn drop_rupee_source(&self, origin: (u32, u32)) -> Option<wallet::RupeeSource> {
+        self.drops.get(&origin)?;
+        Some(wallet::RupeeSource::SharedDrop { sender_tag: origin.0, spawn: origin.1 })
+    }
+
+    /// The overlay and the test console share one accounting path.
+    pub fn observed_external_delta(&self) -> i32 {
+        self.observed_external
+    }
+
+    /// Recalculate against observed RAM only once the previous native
+    /// correction has completed. Replace corrections still in the Rust queue.
+    pub fn reconcile_wallet(&mut self, memory: &mut Memory, delta: i32) {
+        self.rewards.retain(|cmd| cmd.op != OP_WALLET);
+        if delta == 0 || !self.attached() {
+            return;
+        }
+        let pending = self.written.wrapping_sub(self.cmd_done_seen).min(WLD_CMD_CAP);
+        for i in 0..pending {
+            let at = self.block + WLD_CMD_BASE + (self.written.wrapping_sub(i) % WLD_CMD_CAP) * WLD_CMD_SIZE;
+            if read_u32(memory, at + CMD_OP) == Some(OP_WALLET) {
+                return;
+            }
+        }
+        self.reward(&WorldChange::Wallet { delta });
+        self.flush(memory);
     }
 
     fn leave_room(&mut self) {
@@ -685,7 +852,10 @@ impl World {
     pub fn frame(&mut self, memory: &mut Memory, snap: &AlbwSnapshot, sender_tag: u32, walkers: &[(Mac, [f32; 3])]) -> Vec<WorldChange> {
         let mut out = Vec::new();
         if !snap.in_game {
-            self.wallet_seen = None;
+            if snap.player_ptr != 0 {
+                clear_external_wallet_delta(snap.player_ptr);
+            }
+            self.reset_wallet_baseline();
         }
         if self.block == 0 || !snap.in_game || snap.scene_pending {
             if snap.scene_pending || !snap.in_game {
@@ -694,6 +864,7 @@ impl World {
             return out;
         }
         self.resync(memory);
+        self.poll_cmd_results(memory);
         self.watch_wallet(memory, snap, &mut out);
         let here = (snap.course, snap.stage);
         if self.room != Some(here) {
@@ -734,6 +905,9 @@ impl World {
         self.counters = read_counters(memory, self.block);
         self.hazards_blocked = read_u32(memory, self.block + LIFE_HAZARDS_BLOCKED).unwrap_or(0);
         self.pickups_blocked = read_u32(memory, self.block + LIFE_PICKUPS_BLOCKED).unwrap_or(0);
+        self.cmd_not_now = read_u32(memory, self.block + WLD_CMD_NOT_NOW).unwrap_or(0);
+        self.cmd_refused = read_u32(memory, self.block + WLD_CMD_REFUSED).unwrap_or(0);
+        self.cmd_interrupted = read_u32(memory, self.block + WLD_CMD_INTERRUPTED).unwrap_or(0);
         out
     }
 
@@ -750,7 +924,36 @@ impl World {
         let done = read_u32(memory, self.block + WLD_CMD_DONE).unwrap_or(0);
         if self.written.wrapping_sub(done) > WLD_CMD_CAP {
             self.written = done;
+            self.cmd_done_seen = done;
             let _ = write_u32(memory, self.block + WLD_CMD_WRITTEN, done);
+            let _ = write_u32(memory, self.block + WLD_CMD_ACTIVE, 0);
+        }
+    }
+
+    fn poll_cmd_results(&mut self, memory: &mut Memory) {
+        let done = read_u32(memory, self.block + WLD_CMD_DONE).unwrap_or(0);
+        let pending = done.wrapping_sub(self.cmd_done_seen);
+        if pending == 0 {
+            return;
+        }
+        if pending > WLD_CMD_CAP {
+            self.cmd_done_seen = done.wrapping_sub(WLD_CMD_CAP);
+        }
+        while self.cmd_done_seen != done {
+            let seq = self.cmd_done_seen.wrapping_add(1);
+            self.cmd_done_seen = seq;
+            let at = self.block + WLD_CMD_BASE + (seq % WLD_CMD_CAP) * WLD_CMD_SIZE;
+            if read_u32(memory, at + CMD_SEQ) != Some(seq) {
+                continue;
+            }
+            let result = read_u32(memory, at + CMD_RESULT).unwrap_or(CMD_RES_NONE);
+            let op = read_u32(memory, at + CMD_OP).unwrap_or(0);
+            match result {
+                CMD_RES_NOT_NOW if self.trace => log::info!("world: cmd #{seq} op {op} deferred"),
+                CMD_RES_REFUSED => log::warn!("world: cmd #{seq} op {op} refused"),
+                CMD_RES_INTERRUPTED => log::warn!("world: cmd #{seq} op {op} interrupted"),
+                _ => {}
+            }
         }
     }
 
@@ -1371,7 +1574,8 @@ impl World {
                 && write_u32(memory, at + CMD_A, command.a)
                 && write_u32(memory, at + CMD_B, command.b)
                 && write_u32(memory, at + CMD_C, command.c)
-                && write_u32(memory, at + CMD_D, command.d);
+                && write_u32(memory, at + CMD_D, command.d)
+                && write_u32(memory, at + CMD_RESULT, CMD_RES_NONE);
             if let Some(data) = &command.data {
                 memory.write_bytes(at + CMD_DATA, data);
             }
@@ -2054,5 +2258,174 @@ mod tests {
         other.frame(&mut memory, &snap(), 2, &[]);
         assert_eq!(read_u32(&mut memory, BLOCK + WLD_BLOCK_COUNT), Some(1));
         assert_eq!(read_f32(&mut memory, BLOCK + WLD_BLOCK_BASE + WBLK_POS), Some(5.5));
+    }
+
+    #[test]
+    fn external_wallet_deltas_are_isolated_from_broadcast_even_when_mixed_or_clamped() {
+        let mut memory = world_memory();
+        let mut world = World::default();
+        world.attach(&mut memory, BLOCK, true);
+        let test_player = 0x0891_0001;
+        let mut here = AlbwSnapshot { rupees: 500, hook_beats: 10, player_ptr: test_player, ..snap() };
+        assert!(world.frame(&mut memory, &here, 1, &[]).is_empty());
+
+        world.absorb_external_wallet_delta(100);
+        here.rupees = 600;
+        here.hook_beats = 11;
+        assert!(world.frame(&mut memory, &here, 1, &[]).is_empty());
+        assert_eq!(world.wallet(), Some(500));
+
+        note_external_wallet_delta(test_player, 1000);
+        here.rupees = 1620;
+        here.hook_beats = 12;
+        assert_eq!(world.frame(&mut memory, &here, 1, &[]), vec![WorldChange::Wallet { delta: 20 }]);
+        assert_eq!(world.wallet(), Some(520));
+
+        note_external_wallet_delta(test_player, 8379);
+        here.rupees = 9999;
+        here.hook_beats = 13;
+        assert!(world.frame(&mut memory, &here, 1, &[]).is_empty());
+
+        note_external_wallet_delta(test_player, -9999);
+        here.rupees = 0;
+        here.hook_beats = 14;
+        assert!(world.frame(&mut memory, &here, 1, &[]).is_empty());
+        assert_eq!(world.wallet(), Some(520));
+
+        let moved_player = 0x0891_0002;
+        note_external_wallet_delta(test_player, 250);
+        here.player_ptr = moved_player;
+        here.rupees = 200;
+        here.hook_beats = 15;
+        assert_eq!(world.frame(&mut memory, &here, 1, &[]), vec![WorldChange::Wallet { delta: -50 }]);
+        assert_eq!(world.wallet(), Some(470));
+        assert!(write_u32(&mut memory, BLOCK + WLD_WALLET_APPLIED, 25));
+        here.rupees += 25;
+        here.hook_beats += 1;
+        assert!(world.frame(&mut memory, &here, 1, &[]).is_empty());
+        assert_eq!(world.wallet(), Some(495));
+        clear_external_wallet_delta(test_player);
+        clear_external_wallet_delta(moved_player);
+    }
+
+    #[test]
+    fn reset_wallet_baseline_suppresses_reload_with_higher_hook_beats() {
+        let mut memory = world_memory();
+        let mut world = World::default();
+        world.attach(&mut memory, BLOCK, true);
+        let test_player = 0x0891_0003;
+        let mut here = AlbwSnapshot { rupees: 200, hook_beats: 100, player_ptr: test_player, ..snap() };
+        assert!(world.frame(&mut memory, &here, 1, &[]).is_empty());
+
+        note_external_wallet_delta(test_player, 100);
+        world.reset_wallet_baseline();
+        assert_eq!(world.wallet(), None);
+
+        assert!(write_u32(&mut memory, BLOCK + WLD_WALLET_APPLIED, 40));
+        here.rupees = 900;
+        here.hook_beats = 500;
+        assert!(world.frame(&mut memory, &here, 1, &[]).is_empty());
+        assert_eq!(world.wallet(), Some(900));
+
+        here.rupees = 910;
+        here.hook_beats = 501;
+        assert_eq!(world.frame(&mut memory, &here, 1, &[]), vec![WorldChange::Wallet { delta: 10 }]);
+        clear_external_wallet_delta(test_player);
+    }
+
+    #[test]
+    fn rewards_queue_coalesces_same_sign_wallet_deltas_at_capacity() {
+        let mut world = World::default();
+        for _ in 0..256 {
+            world.reward(&WorldChange::Wallet { delta: 5 });
+        }
+        world.reward(&WorldChange::Wallet { delta: 20 });
+        assert_eq!(world.rewards.len(), 256);
+        let sum: i32 = world.rewards.iter().map(|c| c.a as i32).sum();
+        assert_eq!(sum, 256 * 5 + 20);
+    }
+
+    #[test]
+    fn flush_clears_stale_cmd_result_and_poll_tracks_harmonized_codes_without_requeue() {
+        let mut memory = world_memory();
+        let mut world = World::default();
+        world.attach(&mut memory, BLOCK, true);
+        let slot1 = BLOCK + WLD_CMD_BASE + WLD_CMD_SIZE;
+        assert!(write_u32(&mut memory, slot1 + CMD_RESULT, CMD_RES_INTERRUPTED));
+
+        world.reward(&WorldChange::Wallet { delta: 15 });
+        let test_player = 0x0891_0010;
+        let here = AlbwSnapshot { rupees: 100, hook_beats: 1, player_ptr: test_player, ..snap() };
+        assert!(world.frame(&mut memory, &here, 1, &[]).is_empty());
+        assert_eq!(read_u32(&mut memory, slot1 + CMD_SEQ), Some(1));
+        assert_eq!(read_u32(&mut memory, slot1 + CMD_RESULT), Some(CMD_RES_NONE));
+
+        let slot2 = BLOCK + WLD_CMD_BASE + 2 * WLD_CMD_SIZE;
+        let slot3 = BLOCK + WLD_CMD_BASE + 3 * WLD_CMD_SIZE;
+        assert!(write_u32(&mut memory, slot1 + CMD_RESULT, CMD_RES_INTERRUPTED));
+        assert!(write_u32(&mut memory, slot2 + CMD_SEQ, 2) && write_u32(&mut memory, slot2 + CMD_RESULT, CMD_RES_NOT_NOW));
+        assert!(write_u32(&mut memory, slot3 + CMD_SEQ, 3) && write_u32(&mut memory, slot3 + CMD_RESULT, CMD_RES_REFUSED));
+        assert!(write_u32(&mut memory, BLOCK + WLD_CMD_DONE, 3));
+        assert!(write_u32(&mut memory, BLOCK + WLD_CMD_NOT_NOW, 1));
+        assert!(write_u32(&mut memory, BLOCK + WLD_CMD_REFUSED, 2));
+        assert!(write_u32(&mut memory, BLOCK + WLD_CMD_INTERRUPTED, 3));
+
+        let next = AlbwSnapshot { rupees: 100, hook_beats: 2, player_ptr: test_player, ..snap() };
+        assert!(world.frame(&mut memory, &next, 1, &[]).is_empty());
+        let probe = world.probe();
+        assert_eq!((probe.cmd_not_now, probe.cmd_refused, probe.cmd_interrupted), (1, 2, 3));
+        assert_eq!(world.cmd_done_seen, 3);
+        assert!(world.queue.is_empty() && world.rewards.is_empty());
+        clear_external_wallet_delta(test_player);
+    }
+
+    #[test]
+    fn resync_rollback_clears_stale_cmd_active() {
+        let mut memory = world_memory();
+        let mut world = World::default();
+        world.attach(&mut memory, BLOCK, true);
+        world.written = 20;
+        world.cmd_done_seen = 19;
+        assert!(write_u32(&mut memory, BLOCK + WLD_CMD_WRITTEN, 20));
+        assert!(write_u32(&mut memory, BLOCK + WLD_CMD_DONE, 0));
+        assert!(write_u32(&mut memory, BLOCK + WLD_CMD_ACTIVE, 20));
+
+        let test_player = 0x0891_0011;
+        let here = AlbwSnapshot { rupees: 100, hook_beats: 5, player_ptr: test_player, ..snap() };
+        assert!(world.frame(&mut memory, &here, 1, &[]).is_empty());
+        assert_eq!(read_u32(&mut memory, BLOCK + WLD_CMD_ACTIVE), Some(0));
+        assert_eq!(read_u32(&mut memory, BLOCK + WLD_CMD_WRITTEN), Some(0));
+        assert_eq!(world.written, 0);
+        assert_eq!(world.cmd_done_seen, 0);
+        clear_external_wallet_delta(test_player);
+    }
+
+    #[test]
+    fn reconciled_wallet_applied_clamps_preserve_shared_balance_without_echo() {
+        let mut memory = world_memory();
+        let mut world = World::default();
+        world.attach(&mut memory, BLOCK, true);
+        let test_player = 0x0891_0012;
+        let mut here = AlbwSnapshot { rupees: 9980, hook_beats: 10, player_ptr: test_player, ..snap() };
+        assert!(world.frame(&mut memory, &here, 1, &[]).is_empty());
+        assert_eq!(world.wallet(), Some(9980));
+
+        assert!(write_u32(&mut memory, BLOCK + WLD_WALLET_APPLIED, 19));
+        here.rupees = 9999;
+        here.hook_beats = 11;
+        assert!(world.frame(&mut memory, &here, 1, &[]).is_empty());
+        assert_eq!(world.wallet(), Some(9999));
+
+        here.rupees = 20;
+        here.hook_beats = 12;
+        assert_eq!(world.frame(&mut memory, &here, 1, &[]), vec![WorldChange::Wallet { delta: -9979 }]);
+        assert_eq!(world.wallet(), Some(20));
+
+        assert!(write_u32(&mut memory, BLOCK + WLD_WALLET_APPLIED, 19u32.wrapping_add((-20i32) as u32)));
+        here.rupees = 0;
+        here.hook_beats = 13;
+        assert!(world.frame(&mut memory, &here, 1, &[]).is_empty());
+        assert_eq!(world.wallet(), Some(0));
+        clear_external_wallet_delta(test_player);
     }
 }

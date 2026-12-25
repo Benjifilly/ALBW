@@ -134,6 +134,19 @@ pub struct Step {
     pub warp: Option<PositionAnchor>,
 }
 
+/// True while Ravio must not reclaim rented items on local death or Continue:
+/// false in solo (no peers) or once local and every connected peer are Fallen/Spectating.
+pub fn suppress_reclaim(local: Life, mates: &[Mate]) -> bool {
+    if mates.is_empty() {
+        return false;
+    }
+    local == Life::Alive || mates.iter().any(Mate::standing)
+}
+
+pub fn suppress_reclaim_with_grace(local: Life, mates: &[Mate], living_peer_in_grace: bool) -> bool {
+    living_peer_in_grace || suppress_reclaim(local, mates)
+}
+
 #[derive(Debug, Default)]
 pub struct Lives {
     pub life: Life,
@@ -682,5 +695,43 @@ mod tests {
         assert!(lives.notices.contains(&Notice::Vane));
         lives.step(&snap(0, 20), &mates, false, true);
         assert_eq!(lives.revive, 1);
+    }
+
+    #[test]
+    fn suppress_reclaim_allows_solo_and_team_wipe_only() {
+        let c: Mac = [2, 0, 0, 0, 0, 3];
+        assert!(!suppress_reclaim(Life::Alive, &[]));
+        assert!(!suppress_reclaim(Life::Fallen, &[]));
+
+        let b_alive = [mate(B, Life::Alive, 0, (0, 26), 4.0)];
+        let b_fallen = [mate(B, Life::Fallen, 0, (0, 26), 4.0)];
+        let b_spec = [mate(B, Life::Spectating, 0, (0, 26), 4.0)];
+        assert!(suppress_reclaim(Life::Fallen, &b_alive));
+        assert!(suppress_reclaim(Life::Spectating, &b_alive));
+        assert!(suppress_reclaim(Life::Alive, &b_fallen));
+        assert!(suppress_reclaim(Life::Alive, &b_spec));
+        assert!(!suppress_reclaim(Life::Fallen, &b_fallen));
+        assert!(!suppress_reclaim(Life::Spectating, &b_fallen));
+        assert!(!suppress_reclaim(Life::Fallen, &b_spec));
+        assert!(!suppress_reclaim(Life::Spectating, &b_spec));
+
+        let mut three = [
+            mate(A, Life::Fallen, 0, (0, 26), 1.0),
+            mate(B, Life::Spectating, 0, (0, 26), 2.0),
+            mate(c, Life::Alive, 0, (0, 26), 3.0),
+        ];
+        assert!(suppress_reclaim(Life::Fallen, &three));
+        three[2].life = Life::Fallen;
+        assert!(!suppress_reclaim(Life::Spectating, &three));
+
+        let loading_peer = [Mate { id: B, life: Life::Alive, revive: 0, at: None, shown: None }];
+        assert!(suppress_reclaim(Life::Fallen, &loading_peer));
+
+        assert!(!suppress_reclaim_with_grace(Life::Fallen, &[], false));
+        assert!(suppress_reclaim_with_grace(Life::Fallen, &[], true));
+        assert!(suppress_reclaim_with_grace(Life::Spectating, &[], true));
+        assert!(suppress_reclaim_with_grace(Life::Alive, &[], true));
+        assert!(!suppress_reclaim_with_grace(Life::Fallen, &b_fallen, false));
+        assert!(suppress_reclaim_with_grace(Life::Fallen, &b_fallen, true));
     }
 }

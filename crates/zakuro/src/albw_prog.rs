@@ -8,6 +8,9 @@ use serde::{Deserialize, Serialize};
 use crate::albw_native::{read_u32, write_u32};
 use crate::Memory;
 
+#[path = "albw_resources.rs"]
+pub mod resources;
+
 pub const COOP_WALL_BLOCK: u32 = 0x007A_FF80;
 pub const COOP_ENEMY_BLOCK_RESERVED: u32 = 0x007A_FF84;
 pub const COOP_PROG_BLOCK: u32 = 0x007A_FF88;
@@ -49,6 +52,9 @@ pub const PRG_SET_AGAIN_LR: usize = 0x00B0;
 // Who set the last flag (a chest's open, a door's): a grant or a key spend takes it
 // as its source, and a grant uses it up.
 pub const PRG_LAST_FLAG_LR: usize = 0x00B4;
+pub const PRG_SUPPRESS_RECLAIM: usize = 0x00B8;
+pub const PRG_CMD_ACTIVE_SEQ: usize = 0x00BC;
+pub const PRG_RESOURCES: usize = 0x00C0;
 pub const PRG_HEADS_END: usize = 0x0100;
 
 pub const PRG_CAP_BASE: usize = 0x0100;
@@ -81,8 +87,9 @@ pub const CAP_TYPE_FLAG: u32 = 1;
 pub const CAP_TYPE_GRANT: u32 = 2;
 pub const CAP_TYPE_SLOT: u32 = 3;
 pub const CAP_TYPE_KEY: u32 = 4;
+pub const CAP_TYPE_SHOP: u32 = 5;
 
-// Keys stay with whoever picks them up; only door spends are told, for the race refund.
+// Legacy door refunds remain available without a host. Hosted dungeons use resources.
 pub const CAP_KEY_SMALL_SPEND: u32 = 1;
 pub const CAP_KEY_BOSS_SPEND: u32 = 3;
 pub const CAP_KEY_MAIAMAI_ADD: u32 = 4;
@@ -106,12 +113,15 @@ pub const OP_BOTTLE_QUEST: u32 = 8;
 
 pub const CMD_PENDING: u32 = 0;
 pub const CMD_APPLIED: u32 = 1;
-pub const CMD_REFUSED: u32 = 2;
-pub const CMD_NOT_NOW: u32 = 3;
+pub const CMD_NOT_NOW: u32 = 2;
+pub const CMD_REFUSED: u32 = 3;
+pub const CMD_INTERRUPTED: u32 = 4;
+pub const CMD_IN_PROGRESS: u32 = 5;
 
 pub const SLOT_MODE_EXACT: u8 = 0;
 pub const SLOT_MODE_MONOTONE_MAX: u8 = 1;
 pub const SLOT_MODE_STAMINA_SCROLL: u8 = 2;
+pub const SLOT_MODE_RECLAIM_RENTED: u8 = 3;
 
 pub const HEART_KIND_PIECE: u8 = 0;
 pub const HEART_KIND_CONTAINER: u8 = 1;
@@ -182,6 +192,38 @@ const SLOT_SWORD_PKG: u8 = 0x24;
 const SLOT_SPIN_ATTACK: u8 = 0x2C;
 const NONE_U32: u32 = u32::MAX;
 const MAX_SNAPSHOT_SOURCES: usize = 2048;
+pub const SNAPSHOT_MAX_BYTES: usize = 128 * 1024;
+const SNAPSHOT_MAGIC: &[u8; 4] = b"PSN1";
+const SNAPSHOT_VERSION_V1: u32 = 1;
+const SNAPSHOT_VERSION: u32 = 2;
+const SNAPSHOT_HEADER_SIZE: usize = 16;
+const MAX_INCLUDED_CURSORS: usize = 64;
+const MAX_SNAPSHOT_CURSORS: usize = 128;
+const SNAPSHOT_QUEUE_FEED_LIMIT: usize = 512;
+const SNAPSHOT_PENDING_CAP: usize = 32_768;
+
+const PTR_COURSE_MGR: u32 = 0x0070_C8E0;
+const PTR_EVENT_MGR: u32 = 0x0070_B728;
+const EVENT_REMAP: u32 = 0x0069_BC52;
+const OFF_INVENTORY: u32 = 0x40C;
+const INV_SLOTS: u32 = 0x28;
+const INV_BOTTLES: u32 = 0x70;
+const INV_MAIAMAI_FOUND: u32 = 0xFC;
+const COURSE_BLOCKS: u32 = 0x44;
+const COURSE_BLOCK_SIZE: u32 = 0x16C;
+const COURSE_FLAG3_OFFSET: u32 = 0x11C;
+
+pub fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
 
 const _: () = assert!(crate::albw_world::COOP_WORLD_BLOCK + 4 <= COOP_WALL_BLOCK);
 const _: () = assert!(crate::albw_wall::COOP_WALL_BLOCK == COOP_WALL_BLOCK);
@@ -214,7 +256,9 @@ const _: () = assert!(PRG_SET_AGAIN_COURSE + 4 <= PRG_SET_AGAIN_INDEX);
 const _: () = assert!(PRG_SET_AGAIN_INDEX + 4 <= PRG_SET_AGAIN_HB);
 const _: () = assert!(PRG_SET_AGAIN_HB + 4 <= PRG_SET_AGAIN_LR);
 const _: () = assert!(PRG_SET_AGAIN_LR + 4 <= PRG_LAST_FLAG_LR);
-const _: () = assert!(PRG_LAST_FLAG_LR + 4 <= PRG_HEADS_END);
+const _: () = assert!(PRG_LAST_FLAG_LR + 4 <= PRG_SUPPRESS_RECLAIM);
+const _: () = assert!(PRG_SUPPRESS_RECLAIM + 4 <= PRG_CMD_ACTIVE_SEQ);
+const _: () = assert!(PRG_CMD_ACTIVE_SEQ + 4 <= PRG_RESOURCES && PRG_RESOURCES + 4 <= PRG_HEADS_END);
 const _: () = assert!(PRG_HEADS_END <= PRG_CAP_BASE);
 const _: () = assert!(PRG_CAP_CAP.is_power_of_two());
 const _: () = assert!(PRG_CAP_BASE + PRG_CAP_CAP * PRG_CAP_SIZE <= PRG_CMD_BASE);
@@ -593,6 +637,9 @@ impl ReplayOp {
             Self::SetEvent { flag, .. } => (1..=EVENT_FLAG_MAX).contains(&flag) && !is_local_event_flag(flag),
             Self::GrantItem { item_id, origin_course, .. } => origin_course < COURSE_CAP && classify_grant_item(item_id).is_some(),
             Self::SetSlot { slot, level, mode, .. } => {
+                if mode == SLOT_MODE_RECLAIM_RENTED {
+                    return RAVIO_SLOTS.contains(&slot) && level == 0;
+                }
                 let Some(max) = slot_max_level(slot) else { return false };
                 level <= max && mode <= SLOT_MODE_STAMINA_SCROLL && (mode != SLOT_MODE_STAMINA_SCROLL || (slot == SLOT_STAMINA_SCROLL && level == 2))
             }
@@ -735,6 +782,9 @@ impl RawCapEntry {
                 let Some(max) = max else { return false };
                 self.b <= max && self.c <= max
             }
+            CAP_TYPE_SHOP => self.caller_lr == 0x0031_20fc
+                && matches!(self.a, 0x09..=0x11 | 0x20..=0x28)
+                && (1..=9999).contains(&self.b),
             CAP_TYPE_KEY => match self.a {
                 CAP_KEY_SMALL_SPEND | CAP_KEY_BOSS_SPEND => {
                     let most = u32::from(if self.a == CAP_KEY_BOSS_SPEND { BOSS_KEY_MAX } else { SMALL_KEY_MAX });
@@ -786,6 +836,15 @@ impl RawCapEntry {
             caller_lr: read_le_u32(bytes, CAP_CALLER_LR)?,
         };
         entry.sane().then_some(entry)
+    }
+
+    pub fn to_ravio_reclaim(&self) -> Option<u8> {
+        if !self.sane() || self.cap_type != CAP_TYPE_SLOT {
+            return None;
+        }
+        let slot = self.a as u8;
+        let lr = self.caller_lr & !1;
+        (lr == LR_RAVIO_RECLAIM && RAVIO_SLOTS.contains(&slot) && self.c == 1 && self.b == 0).then_some(slot)
     }
 
     pub fn to_change(&self) -> Option<ProgChange> {
@@ -857,7 +916,7 @@ impl RawCapEntry {
 
 impl RawCmdEntry {
     pub fn sane(&self) -> bool {
-        self.seq != 0 && self.result <= CMD_NOT_NOW && self.to_replay_op().is_some()
+        self.seq != 0 && self.result <= CMD_IN_PROGRESS && self.to_replay_op().is_some()
     }
 
     pub fn to_replay_op(&self) -> Option<ReplayOp> {
@@ -1016,9 +1075,28 @@ impl FlagNoiseFilter {
     }
 }
 
+#[derive(Deserialize)]
+struct ProgSnapshotV1 {
+    epoch: u64,
+    included_cursors: BTreeMap<u32, u32>,
+    course_flags: BTreeSet<(u8, u16)>,
+    event_flags: BTreeSet<u16>,
+    slots: BTreeMap<u8, u32>,
+    sword_pkg: QuestStep,
+    max_health: u8,
+    heart_pieces: u8,
+    maiamai_total: u8,
+    maiamai_spent: u8,
+    bottles: u8,
+    bottle_quest: BottleQuestState,
+    claimed_sources: BTreeMap<SourceKey, u32>,
+}
+
 /// Aggregated persisted progression snapshot for join-in-progress synchronization.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProgSnapshot {
+    pub epoch: u64,
+    pub included_cursors: BTreeMap<u32, u32>,
     pub course_flags: BTreeSet<(u8, u16)>,
     pub event_flags: BTreeSet<u16>,
     pub slots: BTreeMap<u8, u32>,
@@ -1030,11 +1108,14 @@ pub struct ProgSnapshot {
     pub bottles: u8,
     pub bottle_quest: BottleQuestState,
     pub claimed_sources: BTreeMap<SourceKey, u32>,
+    pub ravio_epochs: BTreeMap<u8, u32>,
 }
 
 impl Default for ProgSnapshot {
     fn default() -> Self {
         Self {
+            epoch: 0,
+            included_cursors: BTreeMap::new(),
             course_flags: BTreeSet::new(),
             event_flags: BTreeSet::new(),
             slots: BTreeMap::new(),
@@ -1046,21 +1127,88 @@ impl Default for ProgSnapshot {
             bottles: 0,
             bottle_quest: BottleQuestState::None,
             claimed_sources: BTreeMap::new(),
+            ravio_epochs: BTreeMap::new(),
         }
     }
 }
 
 impl ProgSnapshot {
     pub fn encode(&self) -> Option<Vec<u8>> {
-        self.sane().then(|| postcard::to_allocvec(self).ok()).flatten()
+        if !self.sane() {
+            return None;
+        }
+        let payload = postcard::to_allocvec(self).ok()?;
+        let total = SNAPSHOT_HEADER_SIZE.checked_add(payload.len())?;
+        if total > SNAPSHOT_MAX_BYTES {
+            return None;
+        }
+        let mut out = Vec::with_capacity(total);
+        out.extend_from_slice(SNAPSHOT_MAGIC);
+        out.extend_from_slice(&SNAPSHOT_VERSION.to_le_bytes());
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(&crc32(&payload).to_le_bytes());
+        out.extend_from_slice(&payload);
+        Some(out)
     }
 
     pub fn decode(bytes: &[u8]) -> Option<Self> {
-        let snap: Self = postcard::from_bytes(bytes).ok()?;
-        snap.sane().then_some(snap)
+        Self::decode_checked(bytes).ok()
+    }
+
+    pub fn decode_checked(bytes: &[u8]) -> Result<Self, &'static str> {
+        if bytes.len() < SNAPSHOT_HEADER_SIZE || bytes.len() > SNAPSHOT_MAX_BYTES {
+            return Err("snapshot size out of bounds");
+        }
+        if &bytes[0..4] != SNAPSHOT_MAGIC {
+            return Err("invalid snapshot magic");
+        }
+        let version = read_le_u32(bytes, 4).ok_or("missing snapshot version")?;
+        if version != SNAPSHOT_VERSION_V1 && version != SNAPSHOT_VERSION {
+            return Err("unsupported snapshot version");
+        }
+        let payload_len = read_le_u32(bytes, 8).ok_or("missing snapshot length")? as usize;
+        let expected_crc = read_le_u32(bytes, 12).ok_or("missing snapshot crc")?;
+        let payload = bytes.get(SNAPSHOT_HEADER_SIZE..).ok_or("truncated snapshot")?;
+        if payload.len() != payload_len {
+            return Err("snapshot length mismatch");
+        }
+        if crc32(payload) != expected_crc {
+            return Err("snapshot crc mismatch");
+        }
+        let snap = if version == SNAPSHOT_VERSION_V1 {
+            let v1: ProgSnapshotV1 = postcard::from_bytes(payload).map_err(|_| "snapshot decode failed")?;
+            Self {
+                epoch: v1.epoch,
+                included_cursors: v1.included_cursors,
+                course_flags: v1.course_flags,
+                event_flags: v1.event_flags,
+                slots: v1.slots,
+                sword_pkg: v1.sword_pkg,
+                max_health: v1.max_health,
+                heart_pieces: v1.heart_pieces,
+                maiamai_total: v1.maiamai_total,
+                maiamai_spent: v1.maiamai_spent,
+                bottles: v1.bottles,
+                bottle_quest: v1.bottle_quest,
+                claimed_sources: v1.claimed_sources,
+                ravio_epochs: BTreeMap::new(),
+            }
+        } else {
+            postcard::from_bytes(payload).map_err(|_| "snapshot decode failed")?
+        };
+        if !snap.sane() {
+            return Err("snapshot failed bounds check");
+        }
+        Ok(snap)
     }
 
     pub fn sane(&self) -> bool {
+        if self.included_cursors.len() > MAX_INCLUDED_CURSORS || self.included_cursors.values().any(|&id| id == 0) {
+            return false;
+        }
+        if self.ravio_epochs.len() > RAVIO_SLOTS.len() || self.ravio_epochs.keys().any(|s| !RAVIO_SLOTS.contains(s)) {
+            return false;
+        }
         if self.course_flags.iter().any(|&(c, idx)| c >= COURSE_CAP || idx >= KIND3_BITS) {
             return false;
         }
@@ -1118,11 +1266,13 @@ struct LocalDoor {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProgState {
     seen_events: BTreeSet<(u32, u32)>,
+    included_cursors: BTreeMap<u32, u32>,
     room_flags: BTreeMap<(u8, u32, u16), bool>,
     temp_course_flags: BTreeMap<(u8, u16), bool>,
     course_flags: BTreeMap<(u8, u16), bool>,
     event_flags: BTreeMap<u16, bool>,
     slots: [u32; INVENTORY_SLOTS as usize],
+    ravio_epochs: BTreeMap<u8, u32>,
     sword_pkg: QuestStep,
     max_health: u8,
     heart_pieces: u8,
@@ -1140,11 +1290,13 @@ impl Default for ProgState {
     fn default() -> Self {
         Self {
             seen_events: BTreeSet::new(),
+            included_cursors: BTreeMap::new(),
             room_flags: BTreeMap::new(),
             temp_course_flags: BTreeMap::new(),
             course_flags: BTreeMap::new(),
             event_flags: BTreeMap::new(),
             slots: [0; INVENTORY_SLOTS as usize],
+            ravio_epochs: BTreeMap::new(),
             sword_pkg: QuestStep::Unobtained,
             max_health: HEART_MIN,
             heart_pieces: 0,
@@ -1212,6 +1364,82 @@ impl ProgState {
         self.claimed_sources.get(&source).copied()
     }
 
+    pub fn included_cursors(&self) -> &BTreeMap<u32, u32> {
+        &self.included_cursors
+    }
+
+    pub fn record_cursor(&mut self, sender: u32, id: u32) {
+        if id == 0 {
+            return;
+        }
+        self.included_cursors
+            .entry(sender)
+            .and_modify(|cur| *cur = (*cur).max(id))
+            .or_insert(id);
+        while self.included_cursors.len() > MAX_INCLUDED_CURSORS {
+            let Some(&drop_key) = self
+                .included_cursors
+                .iter()
+                .filter(|(&k, _)| k != sender)
+                .min_by_key(|(&k, &v)| (v, k))
+                .map(|(k, _)| k)
+            else {
+                break;
+            };
+            self.included_cursors.remove(&drop_key);
+        }
+    }
+
+    pub fn ravio_epoch(&self, slot: u8) -> u32 {
+        self.ravio_epochs.get(&slot).copied().unwrap_or(0)
+    }
+
+    fn bump_ravio_rent_epoch(&mut self, slot: u8) {
+        let cur = self.ravio_epoch(slot);
+        let next = if cur % 2 == 0 { cur.saturating_add(1) } else { cur.saturating_add(2) };
+        self.ravio_epochs.insert(slot, next);
+    }
+
+    fn bump_ravio_wipe_epoch(&mut self, slot: u8) {
+        let cur = self.ravio_epoch(slot);
+        let next = if cur % 2 == 0 { cur.saturating_add(2) } else { cur.saturating_add(1) };
+        self.ravio_epochs.insert(slot, next);
+    }
+
+    pub fn record_ravio_wipe(&mut self, slot: u8) -> bool {
+        if !RAVIO_SLOTS.contains(&slot) || self.slots[slot as usize] >= 2 {
+            return false;
+        }
+        let dropped = self.slots[slot as usize] == 1;
+        self.slots[slot as usize] = 0;
+        self.bump_ravio_wipe_epoch(slot);
+        dropped
+    }
+
+    pub fn drop_rented_slot(&mut self, slot: u8) -> bool {
+        if !RAVIO_SLOTS.contains(&slot) || self.slots[slot as usize] != 1 {
+            return false;
+        }
+        self.slots[slot as usize] = 0;
+        self.bump_ravio_wipe_epoch(slot);
+        true
+    }
+
+    pub fn drop_rented_on_team_wipe(&mut self) -> Vec<ReplayOp> {
+        let mut ops = Vec::new();
+        for slot in RAVIO_SLOTS {
+            if self.drop_rented_slot(slot) {
+                ops.push(ReplayOp::SetSlot {
+                    slot,
+                    level: 0,
+                    mode: SLOT_MODE_RECLAIM_RENTED,
+                    refresh_hud: slot_has_hud_refresh(slot),
+                });
+            }
+        }
+        ops
+    }
+
     fn effective_maiamai_spent(&self) -> u8 {
         let nice_count = RAVIO_SLOTS.iter().filter(|&&s| self.slots[s as usize] >= 3).count() as u8;
         self.maiamai_total.min(self.maiamai_spent.max(nice_count.saturating_mul(10)))
@@ -1247,6 +1475,7 @@ impl ProgState {
         if !event.sane() || !self.seen_events.insert((event.sender, event.id)) {
             return LocalApplied::default();
         }
+        self.record_cursor(event.sender, event.id);
         if let ProgChange::DoorSpend { course, is_boss, door } = event.change {
             self.local_doors.entry(door).or_insert(LocalDoor { sender: event.sender, course, is_boss, refunded: false });
             return LocalApplied { broadcast: true, replay: self.note_door_spend(door, event.sender) };
@@ -1259,6 +1488,7 @@ impl ProgState {
         if !event.sane() || !self.seen_events.insert((event.sender, event.id)) {
             return Vec::new();
         }
+        self.record_cursor(event.sender, event.id);
         self.apply_change(event.sender, event.change)
     }
 
@@ -1393,6 +1623,9 @@ impl ProgState {
             return;
         }
         let old_unspent = self.maiamai_unspent();
+        if RAVIO_SLOTS.contains(&slot) && cur == 0 && level == 1 {
+            self.bump_ravio_rent_epoch(slot);
+        }
         self.slots[slot as usize] = level;
         let mode = if stamina_scroll && slot == SLOT_STAMINA_SCROLL {
             SLOT_MODE_STAMINA_SCROLL
@@ -1514,8 +1747,16 @@ impl ProgState {
     }
 
     pub fn to_snapshot(&self) -> ProgSnapshot {
+        self.to_snapshot_with_epoch(0)
+    }
+
+    pub fn to_snapshot_with_epoch(&self, epoch: u64) -> ProgSnapshot {
         let course_flags = self.course_flags.iter().filter_map(|(&k, &v)| v.then_some(k)).collect();
-        let event_flags = self.event_flags.iter().filter_map(|(&k, &v)| v.then_some(k)).collect();
+        let event_flags = if events_shared() {
+            self.event_flags.iter().filter_map(|(&k, &v)| (v && !is_local_event_flag(k)).then_some(k)).collect()
+        } else {
+            BTreeSet::new()
+        };
         let slots = self
             .slots
             .iter()
@@ -1523,6 +1764,8 @@ impl ProgState {
             .filter_map(|(s, &lvl)| (lvl > 0).then_some((s as u8, lvl)))
             .collect();
         ProgSnapshot {
+            epoch,
+            included_cursors: self.included_cursors.clone(),
             course_flags,
             event_flags,
             slots,
@@ -1534,6 +1777,7 @@ impl ProgState {
             bottles: self.bottles,
             bottle_quest: self.bottle_quest,
             claimed_sources: self.claimed_sources.clone(),
+            ravio_epochs: self.ravio_epochs.iter().filter_map(|(&s, &e)| (e > 0).then_some((s, e))).collect(),
         }
     }
 
@@ -1542,11 +1786,16 @@ impl ProgState {
         if !snap.sane() {
             return ops;
         }
+        for (&sender, &id) in &snap.included_cursors {
+            self.record_cursor(sender, id);
+        }
         for &(course, index) in &snap.course_flags {
             self.apply_flag(course, 0, 3, index, true, false, &mut ops);
         }
-        for &flag in &snap.event_flags {
-            self.apply_flag(0, 0, 4, flag, true, false, &mut ops);
+        if events_shared() {
+            for &flag in &snap.event_flags {
+                self.apply_flag(0, 0, 4, flag, true, false, &mut ops);
+            }
         }
         for (&src, &owner) in &snap.claimed_sources {
             self.claimed_sources
@@ -1555,7 +1804,7 @@ impl ProgState {
                 .or_insert(owner);
         }
         for (&slot, &level) in &snap.slots {
-            if slot == SLOT_SWORD_PKG {
+            if slot == SLOT_SWORD_PKG || RAVIO_SLOTS.contains(&slot) {
                 continue;
             }
             if slot == SLOT_SWORD && level >= 2 && self.slots[SLOT_SWORD as usize] < 2 {
@@ -1568,28 +1817,83 @@ impl ProgState {
                 self.apply_slot(slot, level, stamina, slot_has_hud_refresh(slot), &mut ops);
             }
         }
+        for slot in RAVIO_SLOTS {
+            let local_level = self.slots[slot as usize];
+            let local_epoch = self.ravio_epoch(slot);
+            let remote_level = snap.slots.get(&slot).copied().unwrap_or(0);
+            let remote_epoch = snap.ravio_epochs.get(&slot).copied().unwrap_or(0);
+            let refresh_hud = slot_has_hud_refresh(slot);
+            if remote_level >= 2 || local_level >= 2 {
+                if remote_level > local_level {
+                    self.apply_slot(slot, remote_level, false, refresh_hud, &mut ops);
+                }
+                let max_epoch = local_epoch.max(remote_epoch);
+                if max_epoch > 0 {
+                    self.ravio_epochs.insert(slot, max_epoch);
+                }
+            } else if remote_epoch > local_epoch {
+                self.ravio_epochs.insert(slot, remote_epoch);
+                if remote_level == 1 && local_level == 0 {
+                    self.slots[slot as usize] = 1;
+                    ops.push(ReplayOp::SetSlot { slot, level: 1, mode: SLOT_MODE_MONOTONE_MAX, refresh_hud });
+                } else if remote_level == 0 && local_level == 1 {
+                    self.slots[slot as usize] = 0;
+                    ops.push(ReplayOp::SetSlot { slot, level: 0, mode: SLOT_MODE_RECLAIM_RENTED, refresh_hud });
+                }
+            } else if remote_epoch == 0 && local_epoch == 0 && remote_level == 1 && local_level == 0 {
+                self.slots[slot as usize] = 1;
+                self.ravio_epochs.insert(slot, 1);
+                ops.push(ReplayOp::SetSlot { slot, level: 1, mode: SLOT_MODE_MONOTONE_MAX, refresh_hud });
+            }
+        }
         self.advance_sword_pkg(snap.sword_pkg, &mut ops);
 
         let old_quarters = self.total_heart_quarters();
         let remote_quarters = (snap.max_health + snap.heart_pieces).min(HEART_MAX);
         if remote_quarters > old_quarters {
-            self.max_health = (remote_quarters & !3).clamp(HEART_MIN, HEART_MAX);
-            self.heart_pieces = if self.max_health == HEART_MAX { 0 } else { remote_quarters & 3 };
-            ops.push(ReplayOp::HeartAdd {
-                kind: HEART_KIND_SET_ABS,
-                max_health: self.max_health,
-                heart_pieces: self.heart_pieces,
-                heal_if_alive: false,
-            });
+            let mut delta = remote_quarters - old_quarters;
+            while delta >= HEART_PIECES_PER_CONTAINER {
+                self.max_health = (self.max_health + HEART_PIECES_PER_CONTAINER).min(HEART_MAX);
+                if self.max_health == HEART_MAX {
+                    self.heart_pieces = 0;
+                }
+                delta -= HEART_PIECES_PER_CONTAINER;
+                ops.push(ReplayOp::HeartAdd {
+                    kind: HEART_KIND_CONTAINER,
+                    max_health: self.max_health,
+                    heart_pieces: self.heart_pieces,
+                    heal_if_alive: false,
+                });
+            }
+            while delta > 0 {
+                let next_pieces = self.heart_pieces + 1;
+                if next_pieces >= HEART_PIECES_PER_CONTAINER {
+                    self.heart_pieces = 0;
+                    self.max_health = (self.max_health + HEART_PIECES_PER_CONTAINER).min(HEART_MAX);
+                } else {
+                    self.heart_pieces = next_pieces;
+                }
+                delta -= 1;
+                ops.push(ReplayOp::HeartAdd {
+                    kind: HEART_KIND_PIECE,
+                    max_health: self.max_health,
+                    heart_pieces: self.heart_pieces,
+                    heal_if_alive: false,
+                });
+            }
         }
 
         let old_total = self.maiamai_total;
-        let old_unspent = self.maiamai_unspent();
         self.maiamai_total = self.maiamai_total.max(snap.maiamai_total).min(MAIAMAI_MAX);
         self.maiamai_spent = self.maiamai_total.min(self.maiamai_spent.max(snap.maiamai_spent));
-        let new_unspent = self.maiamai_unspent();
-        if self.maiamai_total != old_total || new_unspent != old_unspent {
-            ops.push(ReplayOp::MaiamaiSync { set_abs: true, total: self.maiamai_total, unspent: new_unspent });
+        let maiamai_delta = self.maiamai_total.saturating_sub(old_total);
+        let unspent = self.maiamai_unspent();
+        for i in 1..=maiamai_delta {
+            ops.push(ReplayOp::MaiamaiSync {
+                set_abs: false,
+                total: old_total + i,
+                unspent,
+            });
         }
 
         while self.bottles < snap.bottles {
@@ -1612,6 +1916,45 @@ impl ProgState {
 pub const HOOK_PROG: u32 = 10;
 /// half the world's queue, which a newcomer's catching up goes through.
 const OWN_LOG_MOST: usize = 1024;
+const REPLAY_QUEUE_CAP: usize = 1024;
+const REPLAY_QUEUE_HARD_CAP: usize = 4096;
+const HELD_QUEUE_CAP: usize = 256;
+const RETRY_DELAY_FRAMES: u32 = 30;
+const MAX_CMD_RETRIES: u8 = 8;
+const RECLAIM_WINDOW_FRAMES: u32 = 600;
+
+fn is_durable_change(change: &ProgChange) -> bool {
+    !matches!(change, ProgChange::Flag { kind: 1 | 2, .. } | ProgChange::DoorSpend { .. })
+}
+
+fn is_durable_replay_op(op: &ReplayOp) -> bool {
+    !matches!(op, ReplayOp::SetFlag { kind: 1 | 2, .. })
+}
+
+fn should_retry_not_now(op: &ReplayOp) -> bool {
+    is_durable_replay_op(op)
+}
+
+fn is_idempotent_replay_op(op: &ReplayOp) -> bool {
+    matches!(
+        op,
+        ReplayOp::SetFlag { .. }
+            | ReplayOp::SetEvent { .. }
+            | ReplayOp::SetSlot { mode: SLOT_MODE_MONOTONE_MAX | SLOT_MODE_STAMINA_SCROLL | SLOT_MODE_RECLAIM_RENTED, .. }
+            | ReplayOp::KeyRefund { .. }
+    )
+}
+
+fn is_rental_grant_for_slot(change: &ProgChange, target_slot: u8) -> bool {
+    match *change {
+        ProgChange::Slot { slot, level: 1, .. } => slot == target_slot,
+        ProgChange::GrantItem { item_id, .. } => matches!(
+            classify_grant_item(item_id),
+            Some(GrantAction::Slot { slot, level: 1, .. }) if slot == target_slot
+        ),
+        _ => false,
+    }
+}
 
 /// shared progression, on by default (FRESC_PROG=0 to disable).
 pub fn wanted() -> bool {
@@ -1655,8 +1998,9 @@ pub struct ProgCounters {
     pub keys: u32,
     pub skipped: u32,
     pub done: u32,
+    pub not_now: u32,
     pub refused: u32,
-    pub failed: u32,
+    pub interrupted: u32,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1670,17 +2014,155 @@ pub struct ProgProbe {
     pub held_len: usize,
 }
 
+#[derive(Default)]
+struct PendingSnapshotOps {
+    flags: BTreeMap<(u8, u8, u32, u16), bool>,
+    events: BTreeMap<u16, (bool, bool)>,
+    grant_sword: Option<(u16, u8, bool)>,
+    slots: BTreeMap<u8, (u32, u8, bool)>,
+    other: VecDeque<ReplayOp>,
+    hearts: VecDeque<ReplayOp>,
+    maiamai_adds: u8,
+    bottle_adds: u8,
+}
+
+impl PendingSnapshotOps {
+    fn is_empty(&self) -> bool {
+        self.flags.is_empty()
+            && self.events.is_empty()
+            && self.grant_sword.is_none()
+            && self.slots.is_empty()
+            && self.other.is_empty()
+            && self.hearts.is_empty()
+            && self.maiamai_adds == 0
+            && self.bottle_adds == 0
+    }
+
+    fn has_reclaim_for(&self, slot: u8) -> bool {
+        self.slots
+            .get(&slot)
+            .is_some_and(|&(_, mode, _)| mode == SLOT_MODE_RECLAIM_RENTED)
+    }
+
+    fn push(&mut self, op: ReplayOp) -> bool {
+        match op {
+            ReplayOp::SetFlag { kind, index, value, course, stage } => {
+                self.flags.insert((kind, course, stage, index), value);
+                true
+            }
+            ReplayOp::SetEvent { flag, value, notify_world } => {
+                self.events
+                    .entry(flag)
+                    .and_modify(|entry| {
+                        entry.0 = value;
+                        entry.1 |= notify_world;
+                    })
+                    .or_insert((value, notify_world));
+                true
+            }
+            ReplayOp::GrantItem { item_id, origin_course, refresh_hud } => {
+                self.grant_sword = Some(match self.grant_sword {
+                    Some((id, c, hud)) => (id, c, hud || refresh_hud),
+                    None => (item_id, origin_course, refresh_hud),
+                });
+                true
+            }
+            ReplayOp::SetSlot { slot, level, mode, refresh_hud } => {
+                self.slots
+                    .entry(slot)
+                    .and_modify(|entry| {
+                        let (cur_lvl, cur_mode, cur_hud) = *entry;
+                        let keep_new = if mode == SLOT_MODE_RECLAIM_RENTED {
+                            cur_lvl <= 1
+                        } else if cur_mode == SLOT_MODE_RECLAIM_RENTED {
+                            level >= 1
+                        } else {
+                            level >= cur_lvl
+                        };
+                        if keep_new {
+                            *entry = (level, mode, cur_hud || refresh_hud);
+                        } else {
+                            entry.2 |= refresh_hud;
+                        }
+                    })
+                    .or_insert((level, mode, refresh_hud));
+                true
+            }
+            ReplayOp::HeartAdd { .. } => {
+                let cap = usize::from(HEART_MAX - HEART_MIN);
+                if self.hearts.len() >= cap {
+                    return false;
+                }
+                self.hearts.push_back(op);
+                true
+            }
+            ReplayOp::MaiamaiSync { set_abs: false, .. } => {
+                self.maiamai_adds = self.maiamai_adds.saturating_add(1).min(MAIAMAI_MAX);
+                true
+            }
+            ReplayOp::BottleQuest { action: BOTTLE_ACTION_EMPTY, .. } => {
+                self.bottle_adds = self.bottle_adds.saturating_add(1).min(BOTTLE_COUNT as u8);
+                true
+            }
+            other => {
+                if self.other.len() >= SNAPSHOT_PENDING_CAP {
+                    return false;
+                }
+                self.other.push_back(other);
+                true
+            }
+        }
+    }
+
+    fn pop_next_non_heart(&mut self) -> Option<ReplayOp> {
+        if let Some((&(kind, course, stage, index), &value)) = self.flags.iter().next() {
+            self.flags.remove(&(kind, course, stage, index));
+            return Some(ReplayOp::SetFlag { kind, index, value, course, stage });
+        }
+        if let Some((&flag, &(value, notify_world))) = self.events.iter().next() {
+            self.events.remove(&flag);
+            return Some(ReplayOp::SetEvent { flag, value, notify_world });
+        }
+        if let Some((item_id, origin_course, refresh_hud)) = self.grant_sword.take() {
+            return Some(ReplayOp::GrantItem { item_id, origin_course, refresh_hud });
+        }
+        if let Some((&slot, &(level, mode, refresh_hud))) = self.slots.iter().next() {
+            self.slots.remove(&slot);
+            return Some(ReplayOp::SetSlot { slot, level, mode, refresh_hud });
+        }
+        if self.maiamai_adds > 0 {
+            self.maiamai_adds -= 1;
+            return Some(ReplayOp::MaiamaiSync { set_abs: false, total: 0, unspent: 0 });
+        }
+        if self.bottle_adds > 0 {
+            self.bottle_adds -= 1;
+            return Some(ReplayOp::BottleQuest { action: BOTTLE_ACTION_EMPTY, target_content: 0, refresh_hud: true });
+        }
+        self.other.pop_front()
+    }
+}
+
 /// the shared progression's side of a frame: the hook's captures read and
 /// turned into events for the others, theirs turned into commands for the hook.
 #[derive(Default)]
 pub struct Progress {
+    pub resources: resources::Shared,
     pub trace: bool,
     block: u32,
     cap_seq: u32,
     written: u32,
-    queue: VecDeque<ReplayOp>,
+    queue: VecDeque<(ReplayOp, u8)>,
     /// hearts for a fallen Link, given once he stands again.
-    held: VecDeque<ReplayOp>,
+    held: VecDeque<(ReplayOp, u8)>,
+    in_flight: BTreeMap<u32, (ReplayOp, u8)>,
+    retry_wait: VecDeque<(ReplayOp, u8, u32)>,
+    snapshot_pending: PendingSnapshotOps,
+    snapshot_resync_pending: bool,
+    snapshot_cursors: BTreeMap<u32, (u32, u64)>,
+    pinned_cursor_tags: BTreeSet<u32>,
+    cursor_tick: u64,
+    suppress_reclaim: bool,
+    reclaim_window_frames: u32,
     state: ProgState,
     noise: FlagNoiseFilter,
     next_id: u32,
@@ -1694,13 +2176,328 @@ impl Progress {
     /// the block the hook reads, kept enabled every frame.
     pub fn attach(&mut self, memory: &mut Memory, block: u32, reset: bool) {
         if reset || block != self.block {
+            let had_block = self.block != 0;
             self.block = block;
             self.cap_seq = read_u32(memory, block + PRG_CAP_HEAD as u32).unwrap_or(0);
             self.written = read_u32(memory, block + PRG_CMD_DONE as u32).unwrap_or(0);
             let _ = write_u32(memory, block + PRG_CMD_WRITTEN as u32, self.written);
-            self.queue.clear();
+            if had_block {
+                let mut requeued = VecDeque::new();
+                for (_, (op, retries)) in std::mem::take(&mut self.in_flight) {
+                    if should_retry_not_now(&op) && retries < MAX_CMD_RETRIES {
+                        requeued.push_back((op, retries));
+                    }
+                }
+                self.queue.retain(|(op, _)| is_durable_replay_op(op));
+                while let Some(entry) = requeued.pop_back() {
+                    self.queue.push_front(entry);
+                }
+                self.trim_queue();
+            }
+            self.read_ram_baseline(memory, had_block);
         }
-        let _ = write_u32(memory, block + PRG_VERSION as u32, PROG_VERSION) && write_u32(memory, block + PRG_ENABLED as u32, 1);
+        let _ = write_u32(memory, block + PRG_VERSION as u32, PROG_VERSION)
+            && write_u32(memory, block + PRG_SUPPRESS_RECLAIM as u32, u32::from(self.suppress_reclaim))
+            && write_u32(memory, block + PRG_ENABLED as u32, 1);
+    }
+
+    fn has_pending_reclaim_for(&self, slot: u8) -> bool {
+        let is_reclaim = |op: &ReplayOp| matches!(op, ReplayOp::SetSlot { slot: s, mode: SLOT_MODE_RECLAIM_RENTED, .. } if *s == slot);
+        self.snapshot_pending.has_reclaim_for(slot)
+            || self.queue.iter().any(|(op, _)| is_reclaim(op))
+            || self.in_flight.values().any(|(op, _)| is_reclaim(op))
+            || self.retry_wait.iter().any(|(op, _, _)| is_reclaim(op))
+    }
+
+    fn read_ram_baseline(&mut self, memory: &mut Memory, is_reattach: bool) {
+        use crate::albw_native::{
+            is_heap_ptr, is_valid_max_health, read_u16, read_u8, OFF_GAME_COURSE, OFF_PLAYER_FROM_SINGLETON,
+            OFF_PLAYER_MAX_HEALTH, PTR_GAME_MGR, PTR_PLAYER_SINGLETON,
+        };
+        let singleton = read_u32(memory, PTR_PLAYER_SINGLETON).unwrap_or(0);
+        let player = if is_heap_ptr(singleton) {
+            read_u32(memory, singleton + OFF_PLAYER_FROM_SINGLETON).unwrap_or(0)
+        } else {
+            0
+        };
+        if is_heap_ptr(player) {
+            if let Some(max_hp) = read_u8(memory, player + OFF_PLAYER_MAX_HEALTH) {
+                if is_valid_max_health(max_hp) && max_hp > self.state.max_health {
+                    self.state.max_health = max_hp;
+                    if max_hp == HEART_MAX {
+                        self.state.heart_pieces = 0;
+                    }
+                }
+            }
+            let inv = player + OFF_INVENTORY;
+            for slot in 0..INVENTORY_SLOTS {
+                let Some(max) = slot_max_level(slot) else { continue };
+                let Some(level) = read_u32(memory, inv + INV_SLOTS + slot as u32 * 4) else { continue };
+                if slot == SLOT_SWORD_PKG {
+                    if level == 2 && self.state.sword_pkg == QuestStep::Unobtained {
+                        self.state.sword_pkg = QuestStep::Held;
+                        self.state.slots[slot as usize] = 2;
+                    }
+                } else if RAVIO_SLOTS.contains(&slot) && level == 1 {
+                    if !is_reattach && self.state.ravio_epoch(slot) == 0 && self.state.slots[slot as usize] == 0 && !self.has_pending_reclaim_for(slot) {
+                        self.state.slots[slot as usize] = 1;
+                        self.state.ravio_epochs.insert(slot, 1);
+                    }
+                } else if level <= max && level > self.state.slots[slot as usize] {
+                    self.state.slots[slot as usize] = level;
+                }
+            }
+            if let Some(found) = read_u8(memory, inv + INV_MAIAMAI_FOUND) {
+                if found <= MAIAMAI_MAX {
+                    self.state.maiamai_total = self.state.maiamai_total.max(found);
+                }
+            }
+            let mut bottle_count = 0u8;
+            for i in 0..BOTTLE_COUNT {
+                if read_u32(memory, inv + INV_BOTTLES + i as u32 * 4).is_some_and(|v| v != 0) {
+                    bottle_count += 1;
+                }
+            }
+            self.state.bottles = self.state.bottles.max(bottle_count);
+        }
+
+        let game = read_u32(memory, PTR_GAME_MGR).unwrap_or(0);
+        let mgr = read_u32(memory, PTR_COURSE_MGR).unwrap_or(0);
+        if is_heap_ptr(game) && is_heap_ptr(mgr) {
+            if let Some(cur_course) = read_u8(memory, game + OFF_GAME_COURSE) {
+                if cur_course < COURSE_CAP
+                    && read_u32(memory, mgr + 0x40) == Some(mgr + COURSE_BLOCKS + cur_course as u32 * COURSE_BLOCK_SIZE)
+                {
+                    for course in 0..COURSE_CAP {
+                        let base = mgr + COURSE_BLOCKS + course as u32 * COURSE_BLOCK_SIZE + COURSE_FLAG3_OFFSET;
+                        if read_u32(memory, base).is_none() {
+                            break;
+                        }
+                        for word_idx in 0..8u32 {
+                            let Some(word) = read_u32(memory, base + word_idx * 4) else { break };
+                            if word == 0 {
+                                continue;
+                            }
+                            for bit in 0..32u32 {
+                                if (word & (1u32 << bit)) != 0 {
+                                    self.state.course_flags.insert((course, (word_idx * 32 + bit) as u16), true);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if events_shared() {
+            let events = read_u32(memory, PTR_EVENT_MGR).unwrap_or(0);
+            if is_heap_ptr(events) {
+                for flag in 1..=EVENT_FLAG_MAX {
+                    if is_local_event_flag(flag) {
+                        continue;
+                    }
+                    let Some(bit) = read_u16(memory, EVENT_REMAP + flag as u32 * 2) else { continue };
+                    if bit == 0 || bit >= EVENT_BITS {
+                        continue;
+                    }
+                    let Some(word) = read_u32(memory, events + 0x48 + (bit as u32 >> 5) * 4) else { continue };
+                    if (word & (1u32 << (bit & 31))) != 0 {
+                        self.state.event_flags.insert(flag, true);
+                    }
+                }
+            }
+        }
+    }
+
+    fn next_cursor_tick(&mut self) -> u64 {
+        self.cursor_tick = self.cursor_tick.wrapping_add(1).max(1);
+        self.cursor_tick
+    }
+
+    pub fn set_active_cursor_tags(&mut self, active: &[u32]) {
+        self.pinned_cursor_tags.clear();
+        for &tag in active {
+            self.pinned_cursor_tags.insert(tag);
+            let tick = self.next_cursor_tick();
+            if let Some(entry) = self.snapshot_cursors.get_mut(&tag) {
+                entry.1 = tick;
+            }
+        }
+        self.evict_snapshot_cursors();
+    }
+
+    fn evict_snapshot_cursors(&mut self) {
+        while self.snapshot_cursors.len() > MAX_SNAPSHOT_CURSORS {
+            let Some((&drop_tag, &(drop_id, _))) = self
+                .snapshot_cursors
+                .iter()
+                .filter(|(&k, _)| !self.pinned_cursor_tags.contains(&k))
+                .min_by_key(|(&k, &(_, tick))| (tick, k))
+            else {
+                break;
+            };
+            self.snapshot_cursors.remove(&drop_tag);
+            log::warn!("prog: snapshot_cursors exceeded {MAX_SNAPSHOT_CURSORS}, evicted inactive tag {drop_tag:08X} (id {drop_id})");
+        }
+    }
+
+    fn touch_snapshot_cursor(&mut self, sender: u32, id: u32) {
+        if id == 0 {
+            return;
+        }
+        let tick = self.next_cursor_tick();
+        self.snapshot_cursors
+            .entry(sender)
+            .and_modify(|(cur, last)| {
+                *cur = (*cur).max(id);
+                *last = tick;
+            })
+            .or_insert((id, tick));
+        self.evict_snapshot_cursors();
+    }
+
+    pub fn record_cursor(&mut self, sender: u32, id: u32) {
+        self.state.record_cursor(sender, id);
+    }
+
+    pub fn build_snapshot(&self, epoch: u64) -> Option<Vec<u8>> {
+        let mut snap = self.state.to_snapshot_with_epoch(epoch);
+        if snap.included_cursors.len() > MAX_INCLUDED_CURSORS {
+            let mut keep: Vec<(u32, u32)> = Vec::with_capacity(MAX_INCLUDED_CURSORS);
+            for (&tag, &id) in &snap.included_cursors {
+                if self.pinned_cursor_tags.contains(&tag) {
+                    keep.push((tag, id));
+                }
+            }
+            let mut rest: Vec<(u64, u32, u32)> = snap
+                .included_cursors
+                .iter()
+                .filter(|(&tag, _)| !self.pinned_cursor_tags.contains(&tag))
+                .map(|(&tag, &id)| {
+                    let tick = self.snapshot_cursors.get(&tag).map_or(0, |&(_, t)| t);
+                    (tick, tag, id)
+                })
+                .collect();
+            rest.sort_by(|a, b| b.cmp(a));
+            for (_, tag, id) in rest {
+                if keep.len() >= MAX_INCLUDED_CURSORS {
+                    break;
+                }
+                keep.push((tag, id));
+            }
+            snap.included_cursors = keep.into_iter().take(MAX_INCLUDED_CURSORS).collect();
+        }
+        snap.encode()
+    }
+
+    pub fn apply_snapshot(&mut self, bytes: &[u8]) -> Result<BTreeMap<u32, u32>, &'static str> {
+        let mut snap = ProgSnapshot::decode_checked(bytes)?;
+        if self.resources.active() {
+            // A guest save or a delayed legacy snapshot cannot pay for an upgrade.
+            snap.maiamai_total = 0;
+            snap.maiamai_spent = 0;
+            for slot in RAVIO_SLOTS {
+                snap.slots.remove(&slot);
+                snap.ravio_epochs.remove(&slot);
+            }
+        }
+        let cursors = snap.included_cursors.clone();
+        for (&sender, &id) in &cursors {
+            self.touch_snapshot_cursor(sender, id);
+        }
+        for op in self.state.merge_snapshot(&snap) {
+            if !replayable(&op) {
+                continue;
+            }
+            if let ReplayOp::SetSlot { slot, mode: SLOT_MODE_RECLAIM_RENTED, .. } = op {
+                self.prune_rental_log(slot);
+            }
+            if !self.snapshot_pending.push(op) {
+                self.snapshot_resync_pending = true;
+                log::warn!("prog: snapshot_pending hit safety cap, scheduling resync from canonical state");
+            }
+        }
+        Ok(cursors)
+    }
+
+    pub fn has_pending_snapshot_ops(&self) -> bool {
+        !self.snapshot_pending.is_empty() || self.snapshot_resync_pending
+    }
+
+    fn drain_snapshot_pending(&mut self, standing: bool) {
+        while self.queue.len() < SNAPSHOT_QUEUE_FEED_LIMIT {
+            let Some(op) = self.snapshot_pending.pop_next_non_heart() else { break };
+            self.enqueue_replay(op, 0);
+        }
+        while let Some(op) = self.snapshot_pending.hearts.front().copied() {
+            if !standing {
+                if self.held.len() >= HELD_QUEUE_CAP {
+                    break;
+                }
+                self.snapshot_pending.hearts.pop_front();
+                self.push_held(op, 0);
+            } else {
+                if self.queue.len() >= SNAPSHOT_QUEUE_FEED_LIMIT {
+                    break;
+                }
+                self.snapshot_pending.hearts.pop_front();
+                self.enqueue_replay(op, 0);
+            }
+        }
+        if self.snapshot_pending.is_empty() && self.snapshot_resync_pending {
+            self.snapshot_resync_pending = false;
+            let snap = self.state.to_snapshot();
+            for &(course, index) in &snap.course_flags {
+                let _ = self.snapshot_pending.push(ReplayOp::SetFlag { kind: 3, index, value: true, course, stage: 0 });
+            }
+            if events_shared() {
+                for &flag in &snap.event_flags {
+                    let _ = self.snapshot_pending.push(ReplayOp::SetEvent { flag, value: true, notify_world: false });
+                }
+            }
+            for (&slot, &level) in &snap.slots {
+                if slot == SLOT_SWORD_PKG {
+                    continue;
+                }
+                if slot == SLOT_SWORD && level >= 2 {
+                    let _ = self.snapshot_pending.push(ReplayOp::GrantItem { item_id: 0x1B, origin_course: 0, refresh_hud: true });
+                    if level > 2 {
+                        let _ = self.snapshot_pending.push(ReplayOp::SetSlot { slot, level, mode: SLOT_MODE_MONOTONE_MAX, refresh_hud: true });
+                    }
+                } else {
+                    let mode = if slot == SLOT_STAMINA_SCROLL && level == 2 { SLOT_MODE_STAMINA_SCROLL } else { SLOT_MODE_MONOTONE_MAX };
+                    let _ = self.snapshot_pending.push(ReplayOp::SetSlot { slot, level, mode, refresh_hud: slot_has_hud_refresh(slot) });
+                }
+            }
+        }
+    }
+
+    pub fn set_suppress_reclaim(&mut self, memory: &mut Memory, suppress: bool) {
+        if self.suppress_reclaim && !suppress {
+            self.reclaim_window_frames = RECLAIM_WINDOW_FRAMES;
+        }
+        self.suppress_reclaim = suppress;
+        if self.block != 0 {
+            let _ = write_u32(memory, self.block + PRG_SUPPRESS_RECLAIM as u32, u32::from(suppress));
+        }
+    }
+
+    pub fn suppress_reclaim(&self) -> bool {
+        self.suppress_reclaim
+    }
+
+    pub fn drop_rented_on_team_wipe(&mut self) {
+        self.resources.reclaim_rentals();
+        for op in self.state.drop_rented_on_team_wipe() {
+            if let ReplayOp::SetSlot { slot, .. } = op {
+                self.prune_rental_log(slot);
+            }
+            self.enqueue_replay(op, 0);
+        }
+    }
+
+    fn prune_rental_log(&mut self, slot: u8) {
+        self.log.retain(|ev| !is_rental_grant_for_slot(&ev.change, slot));
     }
 
     pub fn attached(&self) -> bool {
@@ -1737,9 +2534,19 @@ impl Progress {
             return out;
         }
         self.frames = self.frames.wrapping_add(1);
+        if self.suppress_reclaim {
+            self.reclaim_window_frames = self.reclaim_window_frames.saturating_sub(1);
+        }
+        let _ = write_u32(memory, self.block + PRG_SUPPRESS_RECLAIM as u32, u32::from(self.suppress_reclaim));
         let head = read_u32(memory, self.block + PRG_CAP_HEAD as u32).unwrap_or(0);
-        if head < self.cap_seq || head.wrapping_sub(self.cap_seq) > PRG_CAP_CAP as u32 * 4 {
+        let gap = head.wrapping_sub(self.cap_seq);
+        if head < self.cap_seq || gap > PRG_CAP_CAP as u32 * 4 {
+            if head > self.cap_seq {
+                log::warn!("prog: capture ring jumped from {} to {head}, resyncing", self.cap_seq);
+            }
             self.cap_seq = head;
+        } else if gap > PRG_CAP_CAP as u32 {
+            log::warn!("prog: capture ring overflowed ({gap} entries since {}), some entries may be lost", self.cap_seq);
         }
         while self.cap_seq != head {
             self.cap_seq = self.cap_seq.wrapping_add(1).max(1);
@@ -1747,6 +2554,27 @@ impl Progress {
             let mut bytes = [0u8; PRG_CAP_SIZE];
             memory.read_bytes(self.block + (PRG_CAP_BASE + (seq as usize % PRG_CAP_CAP) * PRG_CAP_SIZE) as u32, &mut bytes);
             let Some(entry) = RawCapEntry::decode(&bytes).filter(|entry| entry.seq == seq) else { continue };
+            if self.resources.capture(entry, standing) { continue; }
+            if let Some(slot) = entry.to_ravio_reclaim() {
+                if self.trace {
+                    log::info!("prog: caught ravio reclaim slot {slot} (lr {:08X}){}", entry.caller_lr, if self.suppress_reclaim { ", suppressed" } else { "" });
+                }
+                if !self.suppress_reclaim && self.state.slot_level(slot) <= 1 {
+                    self.resources.reclaim_rentals();
+                    self.state.record_ravio_wipe(slot);
+                    self.prune_rental_log(slot);
+                    self.next_id = self.next_id.wrapping_add(1).max(1);
+                    let event = ProgEvent {
+                        sender,
+                        id: self.next_id,
+                        change: ProgChange::Slot { slot, level: 0, stamina_scroll: false },
+                    };
+                    self.state.seen_events.insert((event.sender, event.id));
+                    self.state.record_cursor(event.sender, event.id);
+                    out.push(event);
+                }
+                continue;
+            }
             let Some(change) = entry.to_change() else { continue };
             if self.trace {
                 log::info!("prog: caught {change:?} (lr {:08X}){}", entry.caller_lr, if standing { "" } else { ", fallen, not told" });
@@ -1764,16 +2592,25 @@ impl Progress {
             let applied = self.state.apply_local(&event);
             if applied.broadcast {
                 out.push(event);
-                self.log.push_back(event);
-                while self.log.len() > OWN_LOG_MOST {
-                    self.log.pop_front();
+                if is_durable_change(&event.change) {
+                    self.log.push_back(event);
+                    while self.log.len() > OWN_LOG_MOST {
+                        self.log.pop_front();
+                    }
                 }
             }
-            self.queue.extend(applied.replay);
+            for op in applied.replay {
+                self.enqueue_replay(op, 0);
+            }
         }
         let _ = write_u32(memory, self.block + PRG_CAP_READ as u32, self.cap_seq);
+        self.tick_retries();
+        self.drain_snapshot_pending(standing);
         if standing {
-            self.queue.extend(self.held.drain(..));
+            let drained: Vec<(ReplayOp, u8)> = self.held.drain(..).collect();
+            for (op, retries) in drained {
+                self.enqueue_replay(op, retries);
+            }
         }
         self.flush(memory);
         self.counters = read_counters(memory, self.block);
@@ -1782,6 +2619,37 @@ impl Progress {
 
     /// what another player's game progressed.
     pub fn apply(&mut self, event: &ProgEvent, standing: bool) {
+        if self.resources.active() && resources::exclusive(event.change) { return; }
+        if let Some((hi, tick)) = self.snapshot_cursors.get_mut(&event.sender) {
+            if event.id <= *hi {
+                self.cursor_tick = self.cursor_tick.wrapping_add(1).max(1);
+                *tick = self.cursor_tick;
+                return;
+            }
+        }
+        if let ProgChange::Slot { slot, level: 0, stamina_scroll: false } = event.change {
+            if RAVIO_SLOTS.contains(&slot) && event.sane() {
+                if (!self.suppress_reclaim || self.reclaim_window_frames > 0) && self.state.seen_events.insert((event.sender, event.id)) {
+                    self.state.record_cursor(event.sender, event.id);
+                    if self.state.slot_level(slot) == 1 {
+                        self.resources.reclaim_rentals();
+                    }
+                    if self.state.record_ravio_wipe(slot) {
+                        self.prune_rental_log(slot);
+                        self.enqueue_replay(
+                            ReplayOp::SetSlot {
+                                slot,
+                                level: 0,
+                                mode: SLOT_MODE_RECLAIM_RENTED,
+                                refresh_hud: slot_has_hud_refresh(slot),
+                            },
+                            0,
+                        );
+                    }
+                }
+                return;
+            }
+        }
         for op in self.state.apply_remote(event) {
             if !replayable(&op) {
                 if self.trace {
@@ -1793,13 +2661,102 @@ impl Progress {
                 log::info!("prog: replaying {op:?} from {:08X}", event.sender);
             }
             if matches!(op, ReplayOp::HeartAdd { .. }) && !standing {
-                self.held.push_back(op);
+                self.push_held(op, 0);
             } else {
-                self.queue.push_back(op);
+                self.enqueue_replay(op, 0);
             }
         }
-        while self.queue.len() > 1024 {
-            self.queue.pop_front();
+    }
+
+    fn push_held(&mut self, op: ReplayOp, retries: u8) {
+        self.held.push_back((op, retries));
+        while self.held.len() > HELD_QUEUE_CAP {
+            self.held.pop_front();
+        }
+    }
+
+    fn enqueue_replay(&mut self, op: ReplayOp, retries: u8) {
+        self.queue.push_back((op, retries));
+        self.trim_queue();
+    }
+
+    fn schedule_retry(&mut self, op: ReplayOp, retries: u8) {
+        self.retry_wait.push_back((op, retries, RETRY_DELAY_FRAMES));
+        while self.retry_wait.len() > REPLAY_QUEUE_CAP {
+            self.retry_wait.pop_front();
+        }
+    }
+
+    fn trim_queue(&mut self) {
+        while self.queue.len() > REPLAY_QUEUE_CAP {
+            if let Some(pos) = self.queue.iter().position(|(existing, _)| !is_durable_replay_op(existing)) {
+                self.queue.remove(pos);
+            } else if self.queue.len() > REPLAY_QUEUE_HARD_CAP {
+                self.queue.pop_front();
+                log::warn!("prog: replay queue exceeded hard cap ({REPLAY_QUEUE_HARD_CAP}), dropped oldest op");
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn tick_retries(&mut self) {
+        if self.retry_wait.is_empty() {
+            return;
+        }
+        let waiting = std::mem::take(&mut self.retry_wait);
+        for (op, retries, left) in waiting {
+            if left > 1 {
+                self.retry_wait.push_back((op, retries, left - 1));
+            } else if matches!(op, ReplayOp::HeartAdd { .. }) {
+                self.push_held(op, retries);
+            } else {
+                self.enqueue_replay(op, retries);
+            }
+        }
+    }
+
+    fn retry_or_warn(&mut self, op: ReplayOp, retries: u8, reason: &str) {
+        if retries < MAX_CMD_RETRIES {
+            if self.trace {
+                log::info!("prog: retrying {reason} {op:?} (attempt {})", retries + 1);
+            }
+            self.schedule_retry(op, retries + 1);
+        } else {
+            log::warn!("prog: gave up retrying {reason} {op:?} after {MAX_CMD_RETRIES} attempts");
+        }
+    }
+
+    fn poll_in_flight(&mut self, memory: &mut Memory, done: u32) {
+        let finished: Vec<u32> = self
+            .in_flight
+            .keys()
+            .copied()
+            .filter(|&seq| done.wrapping_sub(seq) < 0x8000_0000)
+            .collect();
+        for seq in finished {
+            let Some((op, retries)) = self.in_flight.remove(&seq) else { continue };
+            let at = self.block + (PRG_CMD_BASE + (seq as usize % PRG_CMD_CAP) * PRG_CMD_SIZE) as u32;
+            if read_u32(memory, at + CMD_SEQ as u32) != Some(seq) {
+                continue;
+            }
+            let result = read_u32(memory, at + CMD_RESULT as u32).unwrap_or(CMD_PENDING);
+            match result {
+                CMD_NOT_NOW if should_retry_not_now(&op) => {
+                    self.retry_or_warn(op, retries, "not now");
+                }
+                CMD_INTERRUPTED => {
+                    if is_durable_replay_op(&op) && is_idempotent_replay_op(&op) {
+                        self.retry_or_warn(op, retries, "interrupted");
+                    } else {
+                        log::warn!("prog: interrupted non-idempotent {op:?} (seq {seq}); not retrying to avoid double-apply");
+                    }
+                }
+                CMD_REFUSED => {
+                    log::warn!("prog: refused {op:?} (seq {seq})");
+                }
+                _ => {}
+            }
         }
     }
 
@@ -1807,16 +2764,20 @@ impl Progress {
     fn flush(&mut self, memory: &mut Memory) {
         let done = read_u32(memory, self.block + PRG_CMD_DONE as u32).unwrap_or(0);
         if self.written.wrapping_sub(done) > PRG_CMD_CAP as u32 {
+            self.in_flight.clear();
             self.written = done;
+        } else {
+            self.poll_in_flight(memory, done);
         }
         while self.written.wrapping_sub(done) < PRG_CMD_CAP as u32 - 1 {
-            let Some(op) = self.queue.pop_front() else { break };
+            let Some((op, retries)) = self.queue.pop_front() else { break };
             let seq = self.written.wrapping_add(1).max(1);
             let at = self.block + (PRG_CMD_BASE + (seq as usize % PRG_CMD_CAP) * PRG_CMD_SIZE) as u32;
             let mut bytes = op.to_raw_cmd(seq).encode();
             bytes[CMD_SEQ..CMD_SEQ + 4].fill(0);
             memory.write_bytes(at, &bytes);
             let _ = write_u32(memory, at + CMD_SEQ as u32, seq);
+            self.in_flight.insert(seq, (op, retries));
             self.written = seq;
             let _ = write_u32(memory, self.block + PRG_CMD_WRITTEN as u32, seq);
         }
@@ -1824,11 +2785,22 @@ impl Progress {
 }
 
 fn read_counters(memory: &mut Memory, block: u32) -> ProgCounters {
-    let mut c = [0u32; 9];
+    let mut c = [0u32; PRG_COUNTER_COUNT];
     for (i, value) in c.iter_mut().enumerate() {
         *value = read_u32(memory, block + (PRG_COUNTERS + i * 4) as u32).unwrap_or(0);
     }
-    ProgCounters { flags: c[0], events: c[1], grants: c[2], slots: c[3], keys: c[4], skipped: c[5], done: c[6], refused: c[7], failed: c[8] }
+    ProgCounters {
+        flags: c[0],
+        events: c[1],
+        grants: c[2],
+        slots: c[3],
+        keys: c[4],
+        skipped: c[5],
+        done: c[6],
+        not_now: c[7],
+        refused: c[8],
+        interrupted: c[9],
+    }
 }
 
 #[cfg(test)]
@@ -2149,11 +3121,12 @@ mod tests {
         assert_eq!(ab.slot_level(0x02), 2);
         assert_eq!(ab.max_health(), 16);
         assert!(ab.course_flag(3, 0));
-        assert!(ab.event_flag(0x219) && ab.event_flag(0x22D));
+        assert_eq!(ab.event_flag(0x219), events_shared());
+        assert_eq!(ab.event_flag(0x22D), events_shared());
 
         // Postcard roundtrip on ProgSnapshot & ProgEvent.
-        let encoded_snap = postcard::to_allocvec(&snap_h).unwrap();
-        let decoded_snap: ProgSnapshot = postcard::from_bytes(&encoded_snap).unwrap();
+        let encoded_snap = snap_h.encode().unwrap();
+        let decoded_snap = ProgSnapshot::decode(&encoded_snap).unwrap();
         assert_eq!(decoded_snap, snap_h);
         assert!(decoded_snap.sane());
 
@@ -2303,5 +3276,667 @@ mod tests {
         assert!(!filter.allow(0x100, 60));
         assert!(filter.is_muted(0x100));
         assert!(filter.allow(0x101, 60));
+    }
+
+    #[test]
+    fn attach_and_reattach_preserve_durable_ops() {
+        let mut memory = prog_memory();
+        let mut progress = Progress::default();
+        let chest = ProgEvent { sender: 9, id: 1, change: ProgChange::Flag { course: 5, stage: 2, kind: 3, index: 11, value: true } };
+        let sword = ProgEvent { sender: 9, id: 2, change: ProgChange::GrantItem { item_id: 0x1B, origin_course: 5, source: None } };
+        let room_sw = ProgEvent { sender: 9, id: 3, change: ProgChange::Flag { course: 5, stage: 2, kind: 1, index: 4, value: true } };
+
+        progress.apply(&chest, true);
+        progress.apply(&sword, true);
+        progress.attach(&mut memory, BLOCK, true);
+        progress.frame(&mut memory, 7, true);
+        assert_eq!(commands(&mut memory), vec![
+            ReplayOp::SetFlag { kind: 3, index: 11, value: true, course: 5, stage: 0 },
+            ReplayOp::GrantItem { item_id: 0x1B, origin_course: 5, refresh_hud: true },
+        ]);
+
+        // Fill command ring completely, then queue an ephemeral and a durable op.
+        for i in 0..PRG_CMD_CAP {
+            progress.apply(&ProgEvent { sender: 9, id: 10 + i as u32, change: ProgChange::Flag { course: 5, stage: 2, kind: 1, index: (1 + (i % 30)) as u16, value: true } }, true);
+        }
+        progress.frame(&mut memory, 7, true);
+        progress.apply(&room_sw, true);
+        let chest2 = ProgEvent { sender: 9, id: 500, change: ProgChange::Flag { course: 5, stage: 2, kind: 3, index: 12, value: true } };
+        progress.apply(&chest2, true);
+        assert!(progress.queue.iter().any(|(op, _)| matches!(op, ReplayOp::SetFlag { kind: 1, .. })));
+        assert!(progress.queue.iter().any(|(op, _)| matches!(op, ReplayOp::SetFlag { kind: 3, index: 12, .. })));
+
+        // Re-attach drops ephemeral ops but keeps durable queued & unacked in-flight ops.
+        progress.attach(&mut memory, BLOCK, true);
+        assert!(progress.queue.iter().all(|(op, _)| is_durable_replay_op(op)));
+        assert!(progress.queue.iter().any(|(op, _)| matches!(op, ReplayOp::SetFlag { kind: 3, index: 12, .. })));
+    }
+
+    #[test]
+    fn ephemeral_events_never_evict_durable_log_or_queue_entries() {
+        let mut memory = prog_memory();
+        let mut progress = Progress::default();
+        progress.attach(&mut memory, BLOCK, true);
+
+        let chest = RawCapEntry { seq: 1, cap_type: CAP_TYPE_FLAG, a: 3, b: 25, c: 1, course: 4, stage: 1, caller_lr: LR_CHEST_OPEN_FLAG };
+        caught(&mut memory, chest);
+        assert_eq!(progress.frame(&mut memory, 7, true).len(), 1);
+        assert_eq!(progress.told().len(), 1);
+
+        let mut seq = 1u32;
+        for batch in 0..(OWN_LOG_MOST / 128 + 2) {
+            for i in 0..128u32 {
+                seq += 1;
+                let entry = if (batch + i as usize) % 3 == 0 {
+                    RawCapEntry { seq, cap_type: CAP_TYPE_FLAG, a: 1, b: 1 + (i % 30), c: (batch % 2) as u32, course: 4, stage: 1, caller_lr: 0 }
+                } else if (batch + i as usize) % 3 == 1 {
+                    RawCapEntry { seq, cap_type: CAP_TYPE_FLAG, a: 2, b: 1 + (i % 200), c: (batch % 2) as u32, course: 4, stage: 1, caller_lr: 0 }
+                } else {
+                    RawCapEntry { seq, cap_type: CAP_TYPE_KEY, a: CAP_KEY_SMALL_SPEND, b: (3 << 16) | (1 + (i % 200)), c: 1, course: 4, stage: 1, caller_lr: LR_DOOR_KEY_SPEND }
+                };
+                caught(&mut memory, entry);
+            }
+            let _ = progress.frame(&mut memory, 7, true);
+        }
+        assert_eq!(progress.told().len(), 1);
+        assert_eq!(progress.told()[0].change, ProgChange::Flag { course: 4, stage: 1, kind: 3, index: 25, value: true });
+
+        // Flooding remote ephemeral kind 1 ops must not evict durable kind 3 replay ops.
+        let durable = ProgEvent { sender: 8, id: 1, change: ProgChange::Flag { course: 3, stage: 0, kind: 3, index: 44, value: true } };
+        progress.apply(&durable, true);
+        for i in 0..(REPLAY_QUEUE_CAP + 200) {
+            progress.apply(&ProgEvent { sender: 8, id: 2 + i as u32, change: ProgChange::Flag { course: 3, stage: 1, kind: 1, index: 1 + (i % 30) as u16, value: (i % 2) == 0 } }, true);
+        }
+        assert_eq!(progress.queue.len(), REPLAY_QUEUE_CAP);
+        assert!(progress.queue.iter().any(|(op, _)| *op == ReplayOp::SetFlag { kind: 3, index: 44, value: true, course: 3, stage: 0 }));
+    }
+
+    #[test]
+    fn refused_durable_and_heart_commands_retry_while_ephemeral_do_not() {
+        let mut memory = prog_memory();
+        let mut progress = Progress::default();
+        progress.attach(&mut memory, BLOCK, true);
+
+        progress.apply(&ProgEvent { sender: 9, id: 1, change: ProgChange::Flag { course: 6, stage: 0, kind: 3, index: 15, value: true } }, true);
+        progress.apply(&ProgEvent { sender: 9, id: 2, change: ProgChange::Flag { course: 6, stage: 1, kind: 1, index: 3, value: true } }, true);
+        progress.apply(&ProgEvent { sender: 9, id: 3, change: ProgChange::Heart { container: true, source: None } }, true);
+        progress.frame(&mut memory, 7, true);
+        assert_eq!(read_u32(&mut memory, BLOCK + PRG_CMD_WRITTEN as u32), Some(3));
+
+        for seq in 1..=3usize {
+            let at = BLOCK + (PRG_CMD_BASE + (seq % PRG_CMD_CAP) * PRG_CMD_SIZE) as u32;
+            assert!(write_u32(&mut memory, at + CMD_RESULT as u32, CMD_NOT_NOW));
+        }
+        assert!(write_u32(&mut memory, BLOCK + PRG_CMD_DONE as u32, 3));
+
+        // While fallen, heart waits in held even after cooldown; kind 3 retries; kind 1 does not.
+        for _ in 0..RETRY_DELAY_FRAMES + 1 {
+            progress.frame(&mut memory, 7, false);
+        }
+        let retried = commands(&mut memory);
+        assert_eq!(retried, vec![ReplayOp::SetFlag { kind: 3, index: 15, value: true, course: 6, stage: 0 }]);
+        assert_eq!(progress.held.len(), 1);
+
+        // Once standing again, held heart flushes.
+        progress.frame(&mut memory, 7, true);
+        assert_eq!(commands(&mut memory), vec![ReplayOp::HeartAdd { kind: HEART_KIND_CONTAINER, max_health: 16, heart_pieces: 0, heal_if_alive: true }]);
+        assert_eq!(progress.in_flight.get(&5).map(|(_, retries)| *retries), Some(1));
+
+        // Succeeding clears in_flight and never retries again.
+        let at5 = BLOCK + (PRG_CMD_BASE + (5 % PRG_CMD_CAP) * PRG_CMD_SIZE) as u32;
+        assert!(write_u32(&mut memory, at5 + CMD_RESULT as u32, CMD_APPLIED));
+        assert!(write_u32(&mut memory, BLOCK + PRG_CMD_DONE as u32, 5));
+        for _ in 0..RETRY_DELAY_FRAMES + 2 {
+            progress.frame(&mut memory, 7, true);
+        }
+        assert!(progress.in_flight.is_empty());
+        assert!(progress.retry_wait.is_empty());
+    }
+
+    #[test]
+    fn refused_command_retries_stop_at_max_attempts_and_preserve_phase0_defaults() {
+        assert!(!events_shared());
+        assert_eq!(KEY_ITEMS_LOCAL, [0x01, 0x02]);
+
+        let mut memory = prog_memory();
+        let mut progress = Progress::default();
+        progress.attach(&mut memory, BLOCK, true);
+        caught(&mut memory, RawCapEntry { seq: 1, cap_type: CAP_TYPE_FLAG, a: 4, b: 0x219, c: 1, course: 0, stage: 0, caller_lr: 0 });
+        assert!(progress.frame(&mut memory, 7, true).is_empty());
+        assert!(progress.told().is_empty());
+
+        progress.apply(&ProgEvent { sender: 9, id: 1, change: ProgChange::Flag { course: 6, stage: 0, kind: 3, index: 16, value: true } }, true);
+        let mut attempts = 0usize;
+        for _ in 0..(RETRY_DELAY_FRAMES as usize * (MAX_CMD_RETRIES as usize + 3)) {
+            progress.frame(&mut memory, 7, true);
+            let done = read_u32(&mut memory, BLOCK + PRG_CMD_DONE as u32).unwrap();
+            let written = read_u32(&mut memory, BLOCK + PRG_CMD_WRITTEN as u32).unwrap();
+            for seq in (done + 1)..=written {
+                let at = BLOCK + (PRG_CMD_BASE + (seq as usize % PRG_CMD_CAP) * PRG_CMD_SIZE) as u32;
+                assert!(write_u32(&mut memory, at + CMD_RESULT as u32, CMD_NOT_NOW));
+                attempts += 1;
+            }
+            assert!(write_u32(&mut memory, BLOCK + PRG_CMD_DONE as u32, written));
+        }
+        assert_eq!(attempts, MAX_CMD_RETRIES as usize + 1);
+        assert!(progress.in_flight.is_empty());
+        assert!(progress.retry_wait.is_empty());
+    }
+
+    #[test]
+    fn cap_head_jump_and_cmd_done_rollback_resync_cleanly() {
+        let mut memory = prog_memory();
+        let mut progress = Progress::default();
+        progress.attach(&mut memory, BLOCK, true);
+
+        // Jump far forward past PRG_CAP_CAP * 4.
+        let far = PRG_CAP_CAP as u32 * 5;
+        assert!(write_u32(&mut memory, BLOCK + PRG_CAP_HEAD as u32, far));
+        assert!(progress.frame(&mut memory, 7, true).is_empty());
+        assert_eq!(progress.cap_seq, far);
+        assert_eq!(read_u32(&mut memory, BLOCK + PRG_CAP_READ as u32), Some(far));
+
+        // Capture right after resync still works.
+        caught(&mut memory, RawCapEntry { seq: far + 1, cap_type: CAP_TYPE_FLAG, a: 3, b: 19, c: 1, course: 2, stage: 0, caller_lr: LR_CHEST_OPEN_FLAG });
+        assert_eq!(progress.frame(&mut memory, 7, true).len(), 1);
+
+        // Rollback of PRG_CMD_DONE past PRG_CMD_CAP clears stale in_flight and resets written.
+        progress.written = 200;
+        progress.in_flight.insert(199, (ReplayOp::SetFlag { kind: 3, index: 19, value: true, course: 2, stage: 0 }, 0));
+        assert!(write_u32(&mut memory, BLOCK + PRG_CMD_DONE as u32, 1));
+        progress.frame(&mut memory, 7, true);
+        assert_eq!(progress.written, 1);
+        assert!(progress.in_flight.is_empty());
+    }
+
+    #[test]
+    fn cmd_codes_and_interrupted_retry_policy() {
+        assert_eq!((CMD_PENDING, CMD_APPLIED, CMD_NOT_NOW, CMD_REFUSED, CMD_INTERRUPTED, CMD_IN_PROGRESS), (0, 1, 2, 3, 4, 5));
+
+        let mut memory = prog_memory();
+        let mut progress = Progress::default();
+        progress.attach(&mut memory, BLOCK, true);
+        for i in 0..PRG_COUNTER_COUNT {
+            assert!(write_u32(&mut memory, BLOCK + (PRG_COUNTERS + i * 4) as u32, 10 + i as u32));
+        }
+        let c = read_counters(&mut memory, BLOCK);
+        assert_eq!((c.done, c.not_now, c.refused, c.interrupted), (16, 17, 18, 19));
+
+        progress.apply(&ProgEvent { sender: 9, id: 1, change: ProgChange::Flag { course: 6, stage: 0, kind: 3, index: 17, value: true } }, true);
+        progress.apply(&ProgEvent { sender: 9, id: 2, change: ProgChange::GrantItem { item_id: 0x1B, origin_course: 0, source: None } }, true);
+        progress.apply(&ProgEvent { sender: 9, id: 3, change: ProgChange::Heart { container: true, source: None } }, true);
+        progress.apply(&ProgEvent { sender: 9, id: 4, change: ProgChange::Flag { course: 6, stage: 0, kind: 3, index: 18, value: true } }, true);
+        progress.frame(&mut memory, 7, true);
+        assert_eq!(read_u32(&mut memory, BLOCK + PRG_CMD_WRITTEN as u32), Some(4));
+
+        for (seq, result) in [(1usize, CMD_INTERRUPTED), (2, CMD_INTERRUPTED), (3, CMD_INTERRUPTED), (4, CMD_REFUSED)] {
+            let at = BLOCK + (PRG_CMD_BASE + (seq % PRG_CMD_CAP) * PRG_CMD_SIZE) as u32;
+            assert!(write_u32(&mut memory, at + CMD_RESULT as u32, result));
+        }
+        assert!(write_u32(&mut memory, BLOCK + PRG_CMD_DONE as u32, 4));
+
+        for _ in 0..RETRY_DELAY_FRAMES + 1 {
+            progress.frame(&mut memory, 7, true);
+        }
+        assert_eq!(commands(&mut memory), vec![ReplayOp::SetFlag { kind: 3, index: 17, value: true, course: 6, stage: 0 }]);
+        assert!(progress.held.is_empty());
+        assert_eq!(progress.in_flight.get(&5).map(|(_, retries)| *retries), Some(1));
+    }
+
+    #[test]
+    fn ravio_suppress_flag_and_team_wipe_reclaim_preserve_bought_and_nice() {
+        let mut memory = prog_memory();
+        let mut progress = Progress::default();
+        progress.attach(&mut memory, BLOCK, true);
+        assert_eq!(read_u32(&mut memory, BLOCK + PRG_SUPPRESS_RECLAIM as u32), Some(0));
+
+        progress.set_suppress_reclaim(&mut memory, true);
+        assert_eq!(read_u32(&mut memory, BLOCK + PRG_SUPPRESS_RECLAIM as u32), Some(1));
+        progress.attach(&mut memory, BLOCK, true);
+        assert_eq!(read_u32(&mut memory, BLOCK + PRG_SUPPRESS_RECLAIM as u32), Some(1));
+
+        let rent_bomb = ProgEvent { sender: 9, id: 1, change: ProgChange::GrantItem { item_id: 0x24, origin_course: 0, source: None } };
+        let buy_bow = ProgEvent { sender: 9, id: 2, change: ProgChange::GrantItem { item_id: 0x0C, origin_course: 0, source: None } };
+        let nice_rod = ProgEvent { sender: 9, id: 3, change: ProgChange::GrantItem { item_id: 0x4D, origin_course: 0, source: None } };
+        progress.apply(&rent_bomb, true);
+        progress.apply(&buy_bow, true);
+        progress.apply(&nice_rod, true);
+        caught(&mut memory, RawCapEntry { seq: 1, cap_type: CAP_TYPE_GRANT, a: 0x24, b: 0, c: 0, course: 0, stage: 0, caller_lr: LR_OBJ_GET_ITEM_GRANT });
+        let _ = progress.frame(&mut memory, 7, true);
+        let _ = commands(&mut memory);
+
+        // Suppressed: local LR_RAVIO_RECLAIM and remote Slot(0) do nothing while teammate lives.
+        caught(&mut memory, RawCapEntry { seq: 2, cap_type: CAP_TYPE_SLOT, a: 0x08, b: 0, c: 1, course: 0, stage: 0, caller_lr: LR_RAVIO_RECLAIM });
+        assert!(progress.frame(&mut memory, 7, false).is_empty());
+        assert_eq!(progress.state.slot_level(0x08), 1);
+        progress.apply(&ProgEvent { sender: 9, id: 10, change: ProgChange::Slot { slot: 0x08, level: 0, stamina_scroll: false } }, false);
+        assert_eq!(progress.state.slot_level(0x08), 1);
+
+        // Team wipe opens grace window; LR_RAVIO_RECLAIM emits Slot(0) even when fallen and prunes rented lv1 from told().
+        progress.set_suppress_reclaim(&mut memory, false);
+        assert_eq!(read_u32(&mut memory, BLOCK + PRG_SUPPRESS_RECLAIM as u32), Some(0));
+        caught(&mut memory, RawCapEntry { seq: 3, cap_type: CAP_TYPE_SLOT, a: 0x08, b: 0, c: 1, course: 0, stage: 0, caller_lr: LR_RAVIO_RECLAIM });
+        let emitted = progress.frame(&mut memory, 7, false);
+        assert_eq!(emitted.len(), 1);
+        assert_eq!(emitted[0].change, ProgChange::Slot { slot: 0x08, level: 0, stamina_scroll: false });
+        assert_eq!(progress.state.slot_level(0x08), 0);
+        assert!(progress.told().is_empty());
+
+        // Remote team-wipe Slot(0) drops rented lv1 even after waiting >10s on Game Over and flipping back to Alive within grace window.
+        let mut mate = Progress::default();
+        mate.attach(&mut memory, BLOCK, true);
+        mate.set_suppress_reclaim(&mut memory, true);
+        mate.apply(&rent_bomb, true);
+        mate.apply(&buy_bow, true);
+        mate.apply(&nice_rod, true);
+        mate.set_suppress_reclaim(&mut memory, false);
+        for _ in 0..RECLAIM_WINDOW_FRAMES + 10 {
+            mate.frame(&mut memory, 8, false);
+        }
+        mate.set_suppress_reclaim(&mut memory, true);
+        mate.apply(&emitted[0], false);
+        mate.apply(&ProgEvent { sender: 7, id: 90, change: ProgChange::Slot { slot: 0x02, level: 0, stamina_scroll: false } }, false);
+        mate.apply(&ProgEvent { sender: 7, id: 91, change: ProgChange::Slot { slot: 0x09, level: 0, stamina_scroll: false } }, false);
+        mate.frame(&mut memory, 8, false);
+        assert_eq!(mate.state.slot_level(0x08), 0);
+        assert_eq!(mate.state.slot_level(0x02), 2);
+        assert_eq!(mate.state.slot_level(0x09), 3);
+        let ops = commands(&mut memory);
+        assert_eq!(ops, vec![
+            ReplayOp::SetSlot { slot: 0x08, level: 1, mode: SLOT_MODE_MONOTONE_MAX, refresh_hud: true },
+            ReplayOp::SetSlot { slot: 0x02, level: 2, mode: SLOT_MODE_MONOTONE_MAX, refresh_hud: true },
+            ReplayOp::SetSlot { slot: 0x09, level: 3, mode: SLOT_MODE_MONOTONE_MAX, refresh_hud: true },
+            ReplayOp::SetSlot { slot: 0x08, level: 0, mode: SLOT_MODE_RECLAIM_RENTED, refresh_hud: true },
+        ]);
+
+        // Once RECLAIM_WINDOW_FRAMES elapse while suppressed, late Slot(0) is ignored again.
+        mate.apply(&ProgEvent { sender: 9, id: 4, change: ProgChange::GrantItem { item_id: 0x25, origin_course: 0, source: None } }, true);
+        for _ in 0..RECLAIM_WINDOW_FRAMES {
+            mate.frame(&mut memory, 8, true);
+        }
+        mate.apply(&ProgEvent { sender: 7, id: 92, change: ProgChange::Slot { slot: 0x0B, level: 0, stamina_scroll: false } }, false);
+        assert_eq!(mate.state.slot_level(0x0B), 1);
+    }
+
+    #[test]
+    fn drop_rented_on_team_wipe_clears_only_level_one_slots() {
+        let mut state = ProgState::new();
+        state.apply_remote(&evt(1, 1, ProgChange::GrantItem { item_id: 0x1B, origin_course: 0, source: None }));
+        state.apply_remote(&evt(1, 2, ProgChange::GrantItem { item_id: 0x24, origin_course: 0, source: None }));
+        state.apply_remote(&evt(1, 3, ProgChange::GrantItem { item_id: 0x0C, origin_course: 0, source: None }));
+        state.apply_remote(&evt(1, 4, ProgChange::GrantItem { item_id: 0x4D, origin_course: 0, source: None }));
+        let ops = state.drop_rented_on_team_wipe();
+        assert_eq!(ops, vec![ReplayOp::SetSlot { slot: 0x08, level: 0, mode: SLOT_MODE_RECLAIM_RENTED, refresh_hud: true }]);
+        assert_eq!(state.slot_level(0x08), 0);
+        assert_eq!(state.slot_level(0x02), 2);
+        assert_eq!(state.slot_level(0x09), 3);
+        assert_eq!(state.slot_level(SLOT_SWORD), 2);
+    }
+
+    #[test]
+    fn snapshot_consolidates_a_and_b_for_c_and_survives_log_eviction() {
+        let mut a = Progress::default();
+        let mut b = Progress::default();
+        // Over 1200 persisted kind 3 chest/door flags from A and B (exceeds OWN_LOG_MOST = 1024).
+        let mut memory = prog_memory();
+        a.attach(&mut memory, BLOCK, true);
+        let mut seq = 0u32;
+        for c in 0..8u8 {
+            for idx in 0..160u16 {
+                seq += 1;
+                caught(&mut memory, RawCapEntry { seq, cap_type: CAP_TYPE_FLAG, a: 3, b: idx as u32, c: 1, course: c as u32, stage: 0, caller_lr: 0 });
+                if seq % 128 == 0 {
+                    let _ = a.frame(&mut memory, 10, true);
+                }
+            }
+        }
+        let _ = a.frame(&mut memory, 10, true);
+        assert_eq!(a.told().len(), OWN_LOG_MOST);
+
+        // B adds Compass (index 0), Master Sword, Nice Bow, Heart Container, Heart Piece, Maiamai, Empty Bottle.
+        for (id, change) in [
+            (1u32, ProgChange::Flag { course: 12, stage: 0, kind: 3, index: 0, value: true }),
+            (2, ProgChange::GrantItem { item_id: 0x1B, origin_course: 0, source: None }),
+            (3, ProgChange::GrantItem { item_id: 0x1C, origin_course: 0, source: None }),
+            (4, ProgChange::GrantItem { item_id: 0x4D, origin_course: 0, source: None }),
+            (5, ProgChange::GrantItem { item_id: 0x04, origin_course: 12, source: None }),
+            (6, ProgChange::GrantItem { item_id: 0x08, origin_course: 12, source: None }),
+            (7, ProgChange::GrantItem { item_id: 0x32, origin_course: 0, source: None }),
+            (8, ProgChange::GrantItem { item_id: 0x13, origin_course: 0, source: None }),
+        ] {
+            let ev = ProgEvent { sender: 20, id, change };
+            b.state.apply_local(&ev);
+            a.apply(&ev, true);
+        }
+        // B also had a rented item that was wiped during a team wipe before C joined.
+        let rent = ProgEvent { sender: 20, id: 9, change: ProgChange::GrantItem { item_id: 0x24, origin_course: 0, source: None } };
+        a.apply(&rent, true);
+        a.set_suppress_reclaim(&mut memory, false);
+        a.apply(&ProgEvent { sender: 20, id: 10, change: ProgChange::Slot { slot: 0x08, level: 0, stamina_scroll: false } }, false);
+        assert_eq!(a.state.slot_level(0x08), 0);
+
+        let snap_bytes = a.build_snapshot(7).unwrap();
+        assert!(snap_bytes.len() <= SNAPSHOT_MAX_BYTES);
+        assert_eq!(a.build_snapshot(7).unwrap(), snap_bytes);
+        let mut bad = snap_bytes.clone();
+        *bad.last_mut().unwrap() ^= 0xFF;
+        assert!(ProgSnapshot::decode_checked(&bad).is_err());
+
+        // C joins fresh and applies A's snapshot even though B is gone and >1024 flags were evicted from told().
+        let mut c = Progress::default();
+        c.attach(&mut memory, BLOCK, true);
+        let cursors = c.apply_snapshot(&snap_bytes).unwrap();
+        assert_eq!(cursors.get(&20), Some(&10));
+        assert!(cursors.get(&10).copied().unwrap_or(0) >= 1280);
+        assert!(c.has_pending_snapshot_ops());
+        assert!(c.queue.len() < REPLAY_QUEUE_CAP);
+
+        for _ in 0..32 {
+            let _ = c.frame(&mut memory, 30, true);
+            let _ = commands(&mut memory);
+        }
+        assert!(!c.has_pending_snapshot_ops());
+        assert!(c.state.course_flag(0, 0));
+        assert!(c.state.course_flag(7, 159));
+        assert!(c.state.course_flag(12, 0));
+        assert_eq!(c.state.slot_level(SLOT_SWORD), 3);
+        assert_eq!(c.state.slot_level(0x09), 3);
+        assert_eq!(c.state.slot_level(0x08), 0);
+        assert_eq!((c.state.max_health(), c.state.heart_pieces()), (16, 1));
+        assert_eq!(c.state.maiamai_total(), 1);
+        assert_eq!(c.state.bottles(), 1);
+    }
+
+    #[test]
+    fn snapshot_merge_is_idempotent_non_downgrading_and_emits_hook_compatible_ops() {
+        let mut src = Progress::default();
+        for (id, change) in [
+            (1u32, ProgChange::GrantItem { item_id: 0x04, origin_course: 0, source: None }),
+            (2, ProgChange::GrantItem { item_id: 0x08, origin_course: 0, source: None }),
+            (3, ProgChange::GrantItem { item_id: 0x08, origin_course: 0, source: None }),
+            (4, ProgChange::GrantItem { item_id: 0x32, origin_course: 0, source: None }),
+            (5, ProgChange::GrantItem { item_id: 0x32, origin_course: 0, source: None }),
+            (6, ProgChange::GrantItem { item_id: 0x13, origin_course: 0, source: None }),
+            (7, ProgChange::GrantItem { item_id: 0x0C, origin_course: 0, source: None }),
+        ] {
+            src.apply(&ProgEvent { sender: 11, id, change }, true);
+        }
+        let snap_bytes = src.build_snapshot(3).unwrap();
+        let snap = ProgSnapshot::decode(&snap_bytes).unwrap();
+
+        let mut dst = Progress::default();
+        // dst already has Nice Bow (lv3), must not downgrade to Bought Bow (lv2).
+        dst.apply(&ProgEvent { sender: 12, id: 1, change: ProgChange::GrantItem { item_id: 0x50, origin_course: 0, source: None } }, true);
+        let ops = dst.state.merge_snapshot(&snap);
+        assert!(ops.contains(&ReplayOp::HeartAdd { kind: HEART_KIND_CONTAINER, max_health: 16, heart_pieces: 0, heal_if_alive: false }));
+        assert!(ops.contains(&ReplayOp::HeartAdd { kind: HEART_KIND_PIECE, max_health: 16, heart_pieces: 1, heal_if_alive: false }));
+        assert!(ops.contains(&ReplayOp::HeartAdd { kind: HEART_KIND_PIECE, max_health: 16, heart_pieces: 2, heal_if_alive: false }));
+        assert!(ops.iter().all(|op| !matches!(op, ReplayOp::HeartAdd { kind: HEART_KIND_SET_ABS, .. } | ReplayOp::MaiamaiSync { set_abs: true, .. })));
+        assert_eq!(ops.iter().filter(|op| matches!(op, ReplayOp::MaiamaiSync { set_abs: false, .. })).count(), 2);
+        assert_eq!(ops.iter().filter(|op| matches!(op, ReplayOp::BottleQuest { action: BOTTLE_ACTION_EMPTY, .. })).count(), 1);
+        assert_eq!(dst.state.slot_level(0x02), 3);
+
+        // Merging again produces zero ops and zero double-add.
+        assert!(dst.state.merge_snapshot(&snap).is_empty());
+        assert_eq!(dst.state.max_health(), 16);
+        assert_eq!(dst.state.heart_pieces(), 2);
+        assert_eq!(dst.state.maiamai_total(), 2);
+        assert_eq!(dst.state.bottles(), 1);
+
+        // Covered event cursor skipped by apply(), newer event still applied.
+        dst.apply_snapshot(&snap_bytes).unwrap();
+        dst.apply(&ProgEvent { sender: 11, id: 5, change: ProgChange::GrantItem { item_id: 0x32, origin_course: 0, source: None } }, true);
+        assert_eq!(dst.state.maiamai_total(), 2);
+        dst.apply(&ProgEvent { sender: 11, id: 8, change: ProgChange::GrantItem { item_id: 0x32, origin_course: 0, source: None } }, true);
+        assert_eq!(dst.state.maiamai_total(), 3);
+
+        // Phase 0/4 invariants remain intact.
+        assert!(!events_shared());
+        assert_eq!(KEY_ITEMS_LOCAL, [0x01, 0x02]);
+        let mut evt_snap = ProgSnapshot::default();
+        evt_snap.event_flags.insert(0x219);
+        assert!(dst.state.merge_snapshot(&evt_snap).is_empty());
+        assert!(!dst.state.event_flag(0x219));
+    }
+
+    #[test]
+    fn ram_baseline_reads_verified_fields_without_overwriting_higher_state_or_individual_fields() {
+        use zakuro_core::memory::{MemoryRegion, MemoryState, Permission};
+        const STATIC_BASE: u32 = 0x0070_9000;
+        const GAME_PTR: u32 = 0x0850_0000;
+        const SINGLETON_PTR: u32 = 0x0850_1000;
+        const PLAYER_PTR: u32 = 0x0850_2000;
+        const COURSE_MGR_PTR: u32 = 0x0850_4000;
+
+        let mut memory = prog_memory();
+        let statics = memory.phys.allocate(MemoryRegion::Application, 0x8000).unwrap();
+        memory.map(STATIC_BASE, statics.addr, 0x8000, Permission::RW, MemoryState::Private);
+        let heap = memory.phys.allocate(MemoryRegion::Application, 0x10000).unwrap();
+        memory.map(GAME_PTR, heap.addr, 0x10000, Permission::RW, MemoryState::Private);
+
+        assert!(write_u32(&mut memory, crate::albw_native::PTR_GAME_MGR, GAME_PTR));
+        assert!(write_u32(&mut memory, crate::albw_native::PTR_PLAYER_SINGLETON, SINGLETON_PTR));
+        assert!(write_u32(&mut memory, PTR_COURSE_MGR, COURSE_MGR_PTR));
+        assert!(write_u32(&mut memory, SINGLETON_PTR + crate::albw_native::OFF_PLAYER_FROM_SINGLETON, PLAYER_PTR));
+        assert!(crate::albw_native::write_u8(&mut memory, GAME_PTR + crate::albw_native::OFF_GAME_COURSE, 2));
+        assert!(write_u32(&mut memory, COURSE_MGR_PTR + 0x40, COURSE_MGR_PTR + COURSE_BLOCKS + 2 * COURSE_BLOCK_SIZE));
+
+        // Individual fields (HP, position) plus shared baseline fields.
+        assert!(crate::albw_native::write_u8(&mut memory, PLAYER_PTR + crate::albw_native::OFF_PLAYER_HEALTH, 7));
+        assert!(crate::albw_native::write_u8(&mut memory, PLAYER_PTR + crate::albw_native::OFF_PLAYER_MAX_HEALTH, 24));
+        assert!(crate::albw_native::write_f32(&mut memory, PLAYER_PTR + crate::albw_native::OFF_ACTOR_POS_X, 123.5));
+        let inv = PLAYER_PTR + OFF_INVENTORY;
+        assert!(write_u32(&mut memory, inv + INV_SLOTS + SLOT_SWORD as u32 * 4, 3));
+        assert!(write_u32(&mut memory, inv + INV_SLOTS + 0x08 * 4, 1));
+        assert!(write_u32(&mut memory, inv + INV_SLOTS + 0x02 * 4, 2));
+        assert!(crate::albw_native::write_u8(&mut memory, inv + INV_MAIAMAI_FOUND, 14));
+        assert!(write_u32(&mut memory, inv + INV_BOTTLES, 2));
+        assert!(write_u32(&mut memory, inv + INV_BOTTLES + 4, 2));
+        assert!(write_u32(&mut memory, COURSE_MGR_PTR + COURSE_BLOCKS + 12 * COURSE_BLOCK_SIZE + COURSE_FLAG3_OFFSET, (1 << 0) | (1 << 9)));
+
+        let mut p = Progress::default();
+        // Remote already gave Nice Bow (lv3) on slot 0x02; RAM lv2 must not downgrade it.
+        p.apply(&ProgEvent { sender: 2, id: 1, change: ProgChange::GrantItem { item_id: 0x50, origin_course: 0, source: None } }, true);
+        p.attach(&mut memory, BLOCK, true);
+
+        assert_eq!(p.state.max_health(), 24);
+        assert_eq!(p.state.slot_level(SLOT_SWORD), 3);
+        assert_eq!(p.state.slot_level(0x08), 1);
+        assert_eq!(p.state.slot_level(0x02), 3);
+        assert_eq!(p.state.maiamai_total(), 14);
+        assert_eq!(p.state.bottles(), 2);
+        assert!(p.state.course_flag(12, 0) && p.state.course_flag(12, 9));
+        // Individual fields remain completely untouched in RAM.
+        assert_eq!(crate::albw_native::read_u8(&mut memory, PLAYER_PTR + crate::albw_native::OFF_PLAYER_HEALTH), Some(7));
+        assert_eq!(crate::albw_native::read_f32(&mut memory, PLAYER_PTR + crate::albw_native::OFF_ACTOR_POS_X), Some(123.5));
+    }
+
+    #[test]
+    fn ravio_rental_never_resurrects_on_reattach_or_stale_v1_v2_snapshots() {
+        use zakuro_core::memory::{MemoryRegion, MemoryState, Permission};
+        const STATIC_BASE: u32 = 0x0070_9000;
+        const SINGLETON_PTR: u32 = 0x0850_1000;
+        const PLAYER_PTR: u32 = 0x0850_2000;
+
+        let mut memory = prog_memory();
+        let statics = memory.phys.allocate(MemoryRegion::Application, 0x8000).unwrap();
+        memory.map(STATIC_BASE, statics.addr, 0x8000, Permission::RW, MemoryState::Private);
+        let heap = memory.phys.allocate(MemoryRegion::Application, 0x8000).unwrap();
+        memory.map(SINGLETON_PTR, heap.addr, 0x8000, Permission::RW, MemoryState::Private);
+        assert!(write_u32(&mut memory, crate::albw_native::PTR_PLAYER_SINGLETON, SINGLETON_PTR));
+        assert!(write_u32(&mut memory, SINGLETON_PTR + crate::albw_native::OFF_PLAYER_FROM_SINGLETON, PLAYER_PTR));
+        let inv = PLAYER_PTR + OFF_INVENTORY;
+        assert!(write_u32(&mut memory, inv + INV_SLOTS + 0x08 * 4, 1));
+        assert!(write_u32(&mut memory, inv + INV_SLOTS + 0x02 * 4, 2));
+
+        let mut p = Progress::default();
+        p.attach(&mut memory, BLOCK, true);
+        assert_eq!((p.state.slot_level(0x08), p.state.ravio_epoch(0x08)), (1, 1));
+        let pre_wipe_v2 = p.build_snapshot(1).unwrap();
+
+        // Build legacy PSN1 v1 bytes carrying the same rented slot 0x08.
+        let mut v1_payload = Vec::new();
+        let mut v1_slots = BTreeMap::new();
+        v1_slots.insert(0x08u8, 1u32);
+        #[derive(Serialize)]
+        struct LegacyV1 {
+            epoch: u64,
+            included_cursors: BTreeMap<u32, u32>,
+            course_flags: BTreeSet<(u8, u16)>,
+            event_flags: BTreeSet<u16>,
+            slots: BTreeMap<u8, u32>,
+            sword_pkg: QuestStep,
+            max_health: u8,
+            heart_pieces: u8,
+            maiamai_total: u8,
+            maiamai_spent: u8,
+            bottles: u8,
+            bottle_quest: BottleQuestState,
+            claimed_sources: BTreeMap<SourceKey, u32>,
+        }
+        let v1_data = postcard::to_allocvec(&LegacyV1 {
+            epoch: 1,
+            included_cursors: BTreeMap::new(),
+            course_flags: BTreeSet::new(),
+            event_flags: BTreeSet::new(),
+            slots: v1_slots,
+            sword_pkg: QuestStep::Unobtained,
+            max_health: HEART_MIN,
+            heart_pieces: 0,
+            maiamai_total: 0,
+            maiamai_spent: 0,
+            bottles: 0,
+            bottle_quest: BottleQuestState::None,
+            claimed_sources: BTreeMap::new(),
+        })
+        .unwrap();
+        v1_payload.extend_from_slice(SNAPSHOT_MAGIC);
+        v1_payload.extend_from_slice(&SNAPSHOT_VERSION_V1.to_le_bytes());
+        v1_payload.extend_from_slice(&(v1_data.len() as u32).to_le_bytes());
+        v1_payload.extend_from_slice(&crc32(&v1_data).to_le_bytes());
+        v1_payload.extend_from_slice(&v1_data);
+
+        // Team wipe drops slot 0x08 -> (0, 2); RAM still has stale 1 while reclaim cmd is pending.
+        p.drop_rented_on_team_wipe();
+        assert_eq!((p.state.slot_level(0x08), p.state.ravio_epoch(0x08)), (0, 2));
+        assert!(p.has_pending_reclaim_for(0x08));
+        p.attach(&mut memory, BLOCK, true);
+        assert_eq!(p.state.slot_level(0x08), 0);
+        assert_eq!(p.state.slot_level(0x02), 2);
+
+        // Drain reclaim cmd, then re-attach again with stale RAM lv1 -> still must not resurrect.
+        p.frame(&mut memory, 1, false);
+        let _ = commands(&mut memory);
+        p.attach(&mut memory, BLOCK, true);
+        assert_eq!(p.state.slot_level(0x08), 0);
+
+        // Neither stale PSN1 v2 pre-wipe nor legacy PSN1 v1 resurrects slot 0x08.
+        p.apply_snapshot(&pre_wipe_v2).unwrap();
+        assert_eq!((p.state.slot_level(0x08), p.state.ravio_epoch(0x08)), (0, 2));
+        p.apply_snapshot(&v1_payload).unwrap();
+        assert_eq!((p.state.slot_level(0x08), p.state.ravio_epoch(0x08)), (0, 2));
+
+        // Legitimate re-rent bumps epoch 2 -> 3 and applies cleanly.
+        p.apply(&ProgEvent { sender: 9, id: 1, change: ProgChange::GrantItem { item_id: 0x24, origin_course: 0, source: None } }, true);
+        assert_eq!((p.state.slot_level(0x08), p.state.ravio_epoch(0x08)), (1, 3));
+
+        // Bought (2) and Nice (3) always win over newer wipe epoch.
+        let mut wiped = ProgSnapshot::default();
+        wiped.ravio_epochs.insert(0x02, 10);
+        wiped.ravio_epochs.insert(0x09, 10);
+        p.apply(&ProgEvent { sender: 9, id: 2, change: ProgChange::GrantItem { item_id: 0x4D, origin_course: 0, source: None } }, true);
+        assert!(p.state.merge_snapshot(&wiped).is_empty());
+        assert_eq!(p.state.slot_level(0x02), 2);
+        assert_eq!(p.state.slot_level(0x09), 3);
+
+        // Fresh peer merging PSN1 v1 initial rent accepts (1, 1).
+        let mut fresh = Progress::default();
+        fresh.apply_snapshot(&v1_payload).unwrap();
+        assert_eq!((fresh.state.slot_level(0x08), fresh.state.ravio_epoch(0x08)), (1, 1));
+    }
+
+    #[test]
+    fn snapshot_cursors_pin_active_tags_and_evict_lru_inactive() {
+        let mut p = Progress::default();
+        p.set_active_cursor_tags(&[100, 200]);
+
+        let mut base = ProgSnapshot::default();
+        base.included_cursors.insert(100, 10);
+        base.included_cursors.insert(200, 20);
+        p.apply_snapshot(&base.encode().unwrap()).unwrap();
+
+        for tag in 1..=200u32 {
+            let mut s = ProgSnapshot::default();
+            s.included_cursors.insert(1000 + tag, tag);
+            p.apply_snapshot(&s.encode().unwrap()).unwrap();
+        }
+        assert!(p.snapshot_cursors.len() <= MAX_SNAPSHOT_CURSORS);
+        assert_eq!(p.snapshot_cursors.get(&100).map(|&(id, _)| id), Some(10));
+        assert_eq!(p.snapshot_cursors.get(&200).map(|&(id, _)| id), Some(20));
+        assert!(!p.snapshot_cursors.contains_key(&1001));
+        assert!(p.snapshot_cursors.contains_key(&1200));
+
+        // Active pinned sender's already-covered Heart event is still deduplicated (no double-add).
+        p.apply(&ProgEvent { sender: 100, id: 10, change: ProgChange::Heart { container: true, source: None } }, true);
+        assert_eq!(p.state.max_health(), HEART_MIN);
+        p.apply(&ProgEvent { sender: 100, id: 11, change: ProgChange::Heart { container: true, source: None } }, true);
+        assert_eq!(p.state.max_health(), HEART_MIN + 4);
+    }
+
+    #[test]
+    fn snapshot_pending_coalesces_handles_5000_flags_and_saturated_held_without_loss() {
+        let mut memory = prog_memory();
+        let mut p = Progress::default();
+        p.attach(&mut memory, BLOCK, true);
+
+        let mut snap = ProgSnapshot::default();
+        for c in 0..20u8 {
+            for idx in 0..256u16 {
+                snap.course_flags.insert((c, idx));
+            }
+        }
+        snap.max_health = HEART_MIN + 8;
+        snap.heart_pieces = 2;
+        let bytes = snap.encode().unwrap();
+
+        // Applying twice coalesces cleanly without duplicating flags or overflowing.
+        p.apply_snapshot(&bytes).unwrap();
+        p.apply_snapshot(&bytes).unwrap();
+        assert_eq!(p.snapshot_pending.flags.len(), 5120);
+        assert!(p.snapshot_pending.hearts.len() == 4);
+
+        // Saturate held with HELD_QUEUE_CAP hearts while fallen: snapshot hearts stay buffered.
+        for i in 0..HELD_QUEUE_CAP {
+            p.push_held(ReplayOp::HeartAdd { kind: HEART_KIND_PIECE, max_health: 16, heart_pieces: (i % 4) as u8, heal_if_alive: true }, 0);
+        }
+        assert_eq!(p.held.len(), HELD_QUEUE_CAP);
+
+        let mut emitted_flags = 0usize;
+        let mut emitted_hearts = 0usize;
+        for _ in 0..64 {
+            p.frame(&mut memory, 1, false);
+            for op in commands(&mut memory) {
+                match op {
+                    ReplayOp::SetFlag { kind: 3, .. } => emitted_flags += 1,
+                    ReplayOp::HeartAdd { .. } => emitted_hearts += 1,
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(emitted_flags, 5120);
+        assert_eq!(emitted_hearts, 0);
+        assert_eq!(p.snapshot_pending.hearts.len(), 4);
+
+        // Once standing again, held + all 4 snapshot hearts drain cleanly with zero loss.
+        for _ in 0..10 {
+            p.frame(&mut memory, 1, true);
+            for op in commands(&mut memory) {
+                if matches!(op, ReplayOp::HeartAdd { .. }) {
+                    emitted_hearts += 1;
+                }
+            }
+        }
+        assert_eq!(emitted_hearts, HELD_QUEUE_CAP + 4);
+        assert!(!p.has_pending_snapshot_ops());
     }
 }

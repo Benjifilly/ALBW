@@ -2,6 +2,7 @@
 //! a menu over it, and the loop that drives the emulated console one frame
 //! at a time.
 
+mod albw_adventure;
 mod albw_bump;
 mod albw_cam;
 mod albw_coop;
@@ -13,6 +14,10 @@ mod albw_map;
 mod albw_native;
 mod albw_overlay;
 mod albw_prog;
+// The standalone reservation/client API is exercised by tests/albw_ravio.rs.
+// The live shop shares the wallet and retransmission queue with other resources.
+#[allow(dead_code)]
+mod albw_ravio;
 mod albw_wall;
 mod albw_world;
 mod audio;
@@ -40,8 +45,10 @@ mod zig;
 mod update;
 
 use crate::i18n::{tf, tr};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, KeyEvent, MouseButton, WindowEvent};
@@ -58,7 +65,7 @@ use input::Keyboard;
 use library::Library;
 use menus::{Action, BossBanner, Menus};
 use albw_life::Life;
-use zakuro_core::room::Mac;
+use zakuro_core::room::{Mac, online};
 use present::Backend;
 use recompile::{Job, Stage, Toolchain, Wanted};
 use settings::{CameraSource, FpsTarget, MicrophoneSource, Renderer, Screens, Settings};
@@ -187,6 +194,20 @@ fn run_inner(linked: Option<Linked>, overlay_choice: OverlayChoice) {
         bring_azahar_albw_save(dir);
     }
 
+    let user_dir = data_dir
+        .as_ref()
+        .map(|d| d.join("user"))
+        .unwrap_or_else(|| std::env::temp_dir().join("albw-user"));
+    let adventures = albw_adventure::AdventureStore::new(&user_dir);
+    let _ = adventures.ensure_dirs();
+    adventures.cleanup_orphaned_temps();
+    adventures.cleanup_stale_sessions(None, Duration::from_secs(7 * 24 * 3600));
+    let selected_adventure_id = settings
+        .last_adventure_id
+        .clone()
+        .filter(|id| adventures.load_meta(id).is_ok());
+    let pending_guest_copy = adventures.last_valid_guest_copy();
+
     let overlay = match overlay_choice {
         OverlayChoice::DefaultAlbw => Some(ActiveOverlay::Albw(albw_overlay::AlbwNativeOverlay::with_data_dir(data_dir.as_deref()))),
         OverlayChoice::Custom(custom) => custom.map(ActiveOverlay::Custom),
@@ -231,6 +252,7 @@ fn run_inner(linked: Option<Linked>, overlay_choice: OverlayChoice) {
         menus: {
             let mut menus = Menus::default();
             menus.slot = 1;
+            menus.internet_tab = std::env::current_exe().ok().is_some_and(|p| p.with_file_name("online").join("ALBW-Online.exe").is_file());
             menus
         },
         jobs: Vec::new(),
@@ -262,6 +284,7 @@ fn run_inner(linked: Option<Linked>, overlay_choice: OverlayChoice) {
         camera: None,
         microphone: None,
         blowing: std::sync::Arc::default(),
+        internet: None,
         room_server: None,
         room_addresses: Vec::new(),
         room_search: None,
@@ -279,7 +302,24 @@ fn run_inner(linked: Option<Linked>, overlay_choice: OverlayChoice) {
         maximized_before_full_screen: false,
         resize_after_full_screen: false,
         playtest,
+        adventures,
+        selected_adventure_id,
+        hosting_adventure: None,
+        adv_host_lock: None,
+        adv_host: None,
+        adv_guest: None,
+        adv_commit_worker: None,
+        adv_known_peers: BTreeSet::new(),
+        adv_guest_last_hello: None,
+        adv_guest_failed_toast_shown: false,
+        active_adventure: None,
+        active_solo_export: None,
+        pending_guest_copy,
+        pending_guest_rom: None,
+        pending_coop_packets: Vec::new(),
     };
+
+    app.refresh_adventure_view();
 
     if let Some(dir) = &app.data_dir {
         app.menus.azahar_save_status = Some(albw_save_status(dir));
@@ -898,6 +938,7 @@ struct App {
     blowing: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// the room this program holds open, and the one it is in.
     room_server: Option<zakuro_core::room::Server>,
+    internet: Option<online::Session>,
     /// where the others reach the room this program holds open.
     room_addresses: Vec<(String, String)>,
     /// a look for rooms on this computer and its network under way, and when
@@ -929,6 +970,48 @@ struct App {
     /// which kept its size, so leaving full screen fits the window to them.
     resize_after_full_screen: bool,
     playtest: Option<playtest::PlaytestBridge>,
+    adventures: albw_adventure::AdventureStore,
+    selected_adventure_id: Option<String>,
+    hosting_adventure: Option<(albw_adventure::AdventureMeta, albw_adventure::SaveBundle, albw_adventure::AdventureLock)>,
+    adv_host_lock: Option<albw_adventure::AdventureLock>,
+    adv_host: Option<albw_adventure::AdventureHostSender>,
+    adv_guest: Option<albw_adventure::AdventureGuestReceiver>,
+    adv_commit_worker: Option<albw_adventure::SaveCommitWorker>,
+    adv_known_peers: BTreeSet<Mac>,
+    adv_guest_last_hello: Option<Instant>,
+    adv_guest_failed_toast_shown: bool,
+    active_adventure: Option<ActiveAdventure>,
+    active_solo_export: Option<albw_adventure::AdventureMeta>,
+    pending_guest_copy: Option<albw_adventure::GuestCopyInfo>,
+    pending_guest_rom: Option<PathBuf>,
+    pending_coop_packets: Vec<(Mac, Vec<u8>)>,
+}
+
+#[derive(Debug, Clone)]
+struct ActiveAdventure {
+    id: String,
+    name: String,
+    savedata_dir: PathBuf,
+    is_host: bool,
+    revision: u64,
+    session_id: String,
+}
+
+static SESSION_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+fn next_session_id() -> String {
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0u128, |d| d.as_nanos());
+    let seq = SESSION_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let id = format!("sess-{:x}-{pid:x}-{seq:x}", (nanos & 0xFFFF_FFFF_FFFF) as u64);
+    if id.len() <= 48 { id } else { id[..48].to_owned() }
+}
+
+fn format_unix_ago(ts: u64) -> String {
+    if ts == 0 {
+        return tr("Not saved yet").into_owned();
+    }
+    ago(UNIX_EPOCH + Duration::from_secs(ts))
 }
 
 /// how long each step of the loop took, its mean and its longest.
@@ -1026,6 +1109,7 @@ impl ApplicationHandler for App {
             }
             Err(error) => {
                 eprintln!("zakuro: could not start the {renderer:?} backend: {error}");
+                self.shutdown();
                 event_loop.exit();
             }
         }
@@ -1060,7 +1144,10 @@ impl ApplicationHandler for App {
             _ => false,
         };
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => {
+                self.shutdown();
+                event_loop.exit();
+            }
             // keys let go while another window has the keyboard never come
             WindowEvent::Focused(focused) => {
                 self.focused = focused;
@@ -1108,6 +1195,7 @@ impl ApplicationHandler for App {
             self.redraw_again = 2;
         }
         if self.stop {
+            self.shutdown();
             event_loop.exit();
             return;
         }
@@ -1149,7 +1237,11 @@ impl App {
             || self.jobs.iter().any(|job| !job.stage().finished())
             || self.pack_copy.is_some()
             || self.pack_loading.is_some()
+            // Keep polling EOS while connecting from the idle library, before a room exists.
+            || self.internet.is_some()
             || self.room.is_some()
+            || self.adv_guest.is_some()
+            || self.adv_commit_worker.is_some()
             || self.dlp_guest.is_some()
             || self.playtest.as_ref().is_some_and(playtest::PlaytestBridge::is_active)
     }
@@ -1314,7 +1406,13 @@ impl App {
             }
             None => None,
         };
-        let system = loader::load(path, config).map_err(|error| format!("could not open {}, {error}", path.display()))?;
+        let mut system = loader::load(path, config).map_err(|error| format!("could not open {}, {error}", path.display()))?;
+        if system.title.as_ref().is_some_and(|t| t.program_id() == ALBW_EUR_PROGRAM_ID) {
+            if let Err(err) = system.services.fs.set_savedata_override(self.desired_savedata_override()) {
+                log::warn!("savedata override rejected: {err}");
+                return Err(tr("Cannot switch save while the game has save files open.").into_owned());
+            }
+        }
         let outdated = system.recompiled.as_ref().is_some_and(|code| code.outdated());
         // the settings ask for the 3D on the GPU, but Vulkan didn't start:
         // only the log said so, while the game ran slowly
@@ -1378,6 +1476,7 @@ impl App {
             || self.menus.mods_open
             || self.menus.albw_essentials_open
             || self.menus.multiplayer_open
+            || self.menus.adventure_modal_open
             || self.menus.cheats_open
             || self.menus.game_settings.is_some()
     }
@@ -1411,6 +1510,10 @@ impl App {
         self.active = self.settings.clone();
         self.apply_vsync();
         self.apply_layout();
+        if self.room.is_none() {
+            self.active_solo_export = None;
+            self.refresh_adventure_view();
+        }
     }
 
     fn toggle_ingame_menu(&mut self) {
@@ -2113,6 +2216,11 @@ impl App {
     fn act(&mut self, action: Action, event_loop: &ActiveEventLoop) {
         match action {
             Action::Play(path) => {
+                if !self.is_coop_adventure_ready() {
+                    self.pending_guest_rom = Some(path);
+                    self.menus.toast = Some(("Syncing adventure…".to_owned(), Instant::now()));
+                    return;
+                }
                 if let Err(error) = self.play(&path) {
                     self.menus.message = Some(error);
                 } else if let Some(window) = &self.window {
@@ -2148,12 +2256,22 @@ impl App {
             Action::SaveState => self.save_state(),
             Action::LoadState => self.load_state(),
             Action::HostRoom => self.host_room(),
+            Action::InternetHost => self.start_internet(None),
+            Action::InternetJoin => self.start_internet(Some(self.menus.internet_code.clone())),
+            Action::InternetDecide(id, yes) => {
+                if let Some(session) = &self.internet {
+                    session.send(online::Control::Decide(id, yes));
+                }
+            }
             Action::JoinRoom => {
                 let address = self.settings.room_address.clone();
                 self.join_room(&address);
             }
             Action::LeaveRoom => self.leave_room(),
             Action::ShowOut(mac) => {
+                if let Some(session) = &self.internet {
+                    session.send(online::Control::Kick(mac));
+                }
                 if let Some(server) = &self.room_server {
                     server.remove(mac);
                 }
@@ -2270,7 +2388,10 @@ impl App {
                     }
                 }
             }
-            Action::Quit => event_loop.exit(),
+            Action::Quit => {
+                self.shutdown();
+                event_loop.exit();
+            }
             Action::Settings => self.apply_settings(),
             Action::SetLayout(layout) => {
                 if let Some(own) = self
@@ -2356,6 +2477,10 @@ impl App {
                 }
             }
             Action::ImportAzaharSave => {
+                if self.room.is_some() || self.active_adventure.is_some() || self.active_solo_export.is_some() {
+                    self.menus.message = Some(tr("Leave the co-op room before importing a personal save.").into_owned());
+                    return;
+                }
                 let data = self.data_dir.clone().or_else(default_data_dir);
                 match data {
                     Some(dir) => match import_azahar_albw_save(&dir, true) {
@@ -2381,6 +2506,130 @@ impl App {
                         Ok(()) => show_folder(&folder),
                         Err(error) => self.menus.message = Some(tf("Cannot create {} ({})", &[&tr("Save data"), &error])),
                     }
+                }
+            }
+            Action::SelectAdventure(id) => {
+                self.selected_adventure_id = id.filter(|i| self.adventures.load_meta(i).is_ok());
+                self.settings.last_adventure_id = self.selected_adventure_id.clone();
+                self.settings.save();
+                self.refresh_adventure_view();
+            }
+            Action::CreateAdventure(name) => {
+                let title = if name.trim().is_empty() { tr("Shared adventure").into_owned() } else { name };
+                match self.adventures.create_empty(&title) {
+                    Ok(meta) => {
+                        self.selected_adventure_id = Some(meta.id.clone());
+                        self.settings.last_adventure_id = Some(meta.id);
+                        self.settings.save();
+                        self.refresh_adventure_view();
+                    }
+                    Err(error) => self.menus.message = Some(error),
+                }
+            }
+            Action::ImportAdventureSlot { name, slot } => {
+                if let Some(personal) = self.personal_savedata_dir() {
+                    let title = if name.trim().is_empty() { tr("Shared adventure").into_owned() } else { name };
+                    match self.adventures.import_from_personal(&title, &personal, slot) {
+                        Ok(meta) => {
+                            self.selected_adventure_id = Some(meta.id.clone());
+                            self.settings.last_adventure_id = Some(meta.id);
+                            self.settings.save();
+                            self.refresh_adventure_view();
+                        }
+                        Err(error) => self.menus.message = Some(error),
+                    }
+                } else {
+                    self.menus.message = Some(tr("Could not determine data directory for ALBW saves.").into_owned());
+                }
+            }
+            Action::RenameAdventure { id, name } => {
+                if let Err(error) = self.adventures.rename(&id, &name) {
+                    self.menus.message = Some(error);
+                } else {
+                    self.refresh_adventure_view();
+                }
+            }
+            Action::DuplicateAdventure { id, name } => match self.adventures.duplicate(&id, &name) {
+                Ok(meta) => {
+                    self.selected_adventure_id = Some(meta.id.clone());
+                    self.settings.last_adventure_id = Some(meta.id);
+                    self.settings.save();
+                    self.refresh_adventure_view();
+                }
+                Err(error) => self.menus.message = Some(error),
+            },
+            Action::DeleteAdventure(id) => {
+                if self.active_adventure.as_ref().is_some_and(|a| a.id == id) {
+                    self.menus.message = Some(tr("Cannot switch save while the game has save files open.").into_owned());
+                } else if let Err(error) = self.adventures.delete(&id) {
+                    self.menus.message = Some(error);
+                } else {
+                    if self.selected_adventure_id.as_deref() == Some(id.as_str()) {
+                        self.selected_adventure_id = None;
+                        self.settings.last_adventure_id = None;
+                        self.settings.save();
+                    }
+                    self.refresh_adventure_view();
+                }
+            }
+            Action::DeleteSoloExport(id) => {
+                if self.active_solo_export.as_ref().is_some_and(|s| s.id == id) {
+                    self.menus.message = Some(tr("Cannot switch save while the game has save files open.").into_owned());
+                } else if let Err(error) = self.adventures.delete_solo_export(&id) {
+                    self.menus.message = Some(error);
+                } else {
+                    self.refresh_adventure_view();
+                }
+            }
+            Action::ContinueAdventureSolo => {
+                if let Err(error) = self.continue_adventure_solo() {
+                    self.menus.message = Some(error);
+                }
+            }
+            Action::PlaySoloExport(id) => {
+                if let Err(error) = self.launch_solo_export(&id) {
+                    self.menus.message = Some(error);
+                }
+            }
+            Action::ReturnToPersonalSave => {
+                if self.room.is_some() {
+                    self.leave_room();
+                } else {
+                    let rom = self.game.as_ref().filter(|g| g.system.title.as_ref().is_some_and(|t| t.program_id() == ALBW_EUR_PROGRAM_ID)).map(|g| g.path.clone());
+                    self.active_solo_export = None;
+                    self.refresh_adventure_view();
+                    if let Some(rom) = rom {
+                        if let Err(error) = self.play(&rom) {
+                            self.menus.message = Some(error);
+                        }
+                    }
+                }
+            }
+            Action::RetryAdventureSync => {
+                if let (Some(guest), Some(room)) = (&mut self.adv_guest, &self.room) {
+                    let now = Instant::now();
+                    self.adv_guest_failed_toast_shown = false;
+                    self.adv_guest_last_hello = Some(now);
+                    let msgs = guest.retry(now);
+                    for msg in msgs {
+                        if let Some(bytes) = msg.encode_adv1() {
+                            let _ = room.send_coop(bytes);
+                        }
+                    }
+                    self.menus.toast = Some(("Syncing adventure…".to_owned(), now));
+                }
+            }
+            Action::CancelAdventureSync => {
+                if let Some(guest) = &mut self.adv_guest {
+                    guest.cancel();
+                }
+                self.leave_room();
+            }
+            Action::OpenAdventureFolder => {
+                let folder = self.adventures.root().to_path_buf();
+                match std::fs::create_dir_all(&folder) {
+                    Ok(()) => show_folder(&folder),
+                    Err(error) => self.menus.message = Some(tf("Cannot create {} ({})", &[&tr("Adventures"), &error])),
                 }
             }
             Action::Keyboard(text, button) => {
@@ -2513,6 +2762,7 @@ impl App {
     fn step(&mut self, event_loop: &ActiveEventLoop) {
         self.poll_playtest(event_loop);
         if self.stop {
+            self.shutdown();
             event_loop.exit();
             return;
         }
@@ -2527,15 +2777,23 @@ impl App {
         }
         self.poll_jobs();
         self.poll_gamepads();
+        self.poll_internet();
         // a room that went away takes the game's local wireless with it
         if let Some(room) = self.room.as_ref().filter(|room| !room.open()) {
             let farewell = room.farewell();
+            let was_guest = !room.is_host();
             self.leave_room();
-            self.menus.message = Some(match farewell {
-                Some(_) => tr("The host showed you out of the room.").into_owned(),
-                None => tr("The room closed, or the connection to it was lost.").into_owned(),
-            });
+            if was_guest && farewell.is_none() {
+                self.menus.toast = Some(("The host left the game.".to_owned(), Instant::now()));
+                self.menus.message = Some(tr("The host left the game.").into_owned());
+            } else {
+                self.menus.message = Some(match farewell {
+                    Some(_) => tr("The host showed you out of the room.").into_owned(),
+                    None => tr("The room closed, or the connection to it was lost.").into_owned(),
+                });
+            }
         }
+        self.poll_adventure();
         self.download_play();
         self.look_for_rooms();
 
@@ -2586,8 +2844,9 @@ impl App {
                 // the sound stops with the game, which is not falling behind
                 audio.hold();
             }
-            if self.game.is_some() {
-                self.coop.keepalive(self.room.as_ref(), ALBW_EUR_PROGRAM_ID, Instant::now());
+            let coop_packets = std::mem::take(&mut self.pending_coop_packets);
+            if self.game.is_some() && self.is_coop_adventure_ready() {
+                self.coop.keepalive_with_packets(self.room.as_ref(), coop_packets, ALBW_EUR_PROGRAM_ID, Instant::now());
             }
             self.poll_playtest_non_emulated();
         }
@@ -2721,6 +2980,7 @@ impl App {
         let outcome = game.system.run_frame();
         // the overlay reads the game the program was built on, not another
         // one its library opened
+        let mut host_commit_pending = false;
         let pid = game.system.title.as_ref().map(|title| title.program_id());
         if let Some(overlay) = self.overlay.as_mut().filter(|overlay| overlay.applies_to(&self.linked, pid)) {
             let text = overlay.frame(&mut game.system.memory);
@@ -2733,16 +2993,39 @@ impl App {
         // sent to them
         if pid == Some(ALBW_EUR_PROGRAM_ID) {
             let linear_base = game.system.kernel.linear_base;
-            self.coop.frame(
-                &mut game.system.memory,
-                linear_base,
-                self.room.as_ref(),
-                self.settings.link_colour,
-                self.settings.solo_tunic,
-                self.settings.bomb_friendly_fire,
-                ALBW_EUR_PROGRAM_ID,
-                Instant::now(),
-            );
+            let coop_packets = std::mem::take(&mut self.pending_coop_packets);
+            let room_ready = self.room.as_ref().is_none_or(|r| {
+                r.is_host()
+                    || (self.adv_guest.as_ref().is_some_and(|g| g.mounted_dir().is_some())
+                        && self.active_adventure.is_some())
+            });
+            if let Some(room) = self.room.as_ref().filter(|_| room_ready) {
+                self.coop.frame_with_packets(
+                    &mut game.system.memory,
+                    linear_base,
+                    room,
+                    coop_packets,
+                    self.settings.link_colour,
+                    self.settings.solo_tunic,
+                    self.settings.bomb_friendly_fire,
+                    ALBW_EUR_PROGRAM_ID,
+                    Instant::now(),
+                );
+            } else {
+                self.coop.frame(
+                    &mut game.system.memory,
+                    linear_base,
+                    None,
+                    self.settings.link_colour,
+                    self.settings.solo_tunic,
+                    self.settings.bomb_friendly_fire,
+                    ALBW_EUR_PROGRAM_ID,
+                    Instant::now(),
+                );
+            }
+            if game.system.services.fs.take_savedata_commit().is_some() {
+                host_commit_pending = true;
+            }
             let snap = albw_native::AlbwSnapshot::read(&mut game.system.memory);
             let scene = (snap.in_game && !snap.scene_pending).then_some((snap.course, snap.stage));
             let here = snap.position_finite().then_some([snap.pos_x, snap.pos_y, snap.pos_z]);
@@ -2871,6 +3154,9 @@ impl App {
                 self.back_to_library();
             }
         }
+        if host_commit_pending {
+            self.submit_host_adventure_commit();
+        }
         self.finish_playtest_frame();
     }
 
@@ -2889,10 +3175,19 @@ impl App {
     /// gives the running game the room the player is in, and tells the room
     /// the game.
     fn link_room(&mut self) {
+        let ready = self.is_coop_adventure_ready();
         let Some(game) = &mut self.game else { return };
+        if !ready {
+            game.system.room = None;
+            return;
+        }
         game.system.room = self.room.as_ref().map(|room| room.link());
         if let Some(room) = &self.room {
             room.playing(&game.name);
+            if game.system.title.as_ref().is_some_and(|t| t.program_id() == ALBW_EUR_PROGRAM_ID) {
+                let snap = albw_native::AlbwSnapshot::read(&mut game.system.memory);
+                self.coop.bind_wallet(room, &snap);
+            }
         }
     }
 
@@ -2918,7 +3213,7 @@ impl App {
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
-        if !self.menus.multiplayer_open || self.room.is_some() {
+        if !self.menus.multiplayer_open || self.menus.internet_tab || self.internet.is_some() || self.room.is_some() {
             return;
         }
         if self.room_search.is_none() && self.last_room_search.is_none_or(|last| last.elapsed() >= Duration::from_secs(2)) {
@@ -2968,56 +3263,649 @@ impl App {
         }
     }
 
+    fn start_internet(&mut self, join: Option<String>) {
+        if self.internet.is_some() || self.room.is_some() { return; }
+        if join.is_none() {
+            match self.prepare_host_adventure() {
+                Ok(prepared) => self.hosting_adventure = Some(prepared),
+                Err(error) => {
+                    self.menus.message = Some(error);
+                    return;
+                }
+            }
+        }
+        self.menus.internet_tab = true;
+        match online::Session::start(&self.nickname(), join.as_deref()) {
+            Ok(session) => {
+                self.menus.internet = Some(online::View { hosting: join.is_none(), ..Default::default() });
+                self.internet = Some(session);
+            }
+            Err(message) => {
+                self.hosting_adventure = None;
+                self.menus.message = Some(tr(message).into_owned());
+            }
+        }
+    }
+
+    fn poll_internet(&mut self) {
+        while let Some(event) = self.internet.as_ref().and_then(online::Session::poll) {
+            match event {
+                online::Event::Connected(room) => {
+                    self.menus.internet_code.clear();
+                    self.enter_room(room);
+                }
+                online::Event::Status(view) => {
+                    if !self.menus.multiplayer_open {
+                        for (id, name) in &view.pending {
+                            if !self.menus.internet.as_ref().is_some_and(|v| v.pending.iter().any(|(old, _)| old == id)) {
+                                self.menus.toast = Some((tf("{} wants to join · F1", &[name]), Instant::now()));
+                            }
+                        }
+                    }
+                    self.menus.internet = Some(view);
+                }
+                online::Event::Error(message) => {
+                    self.leave_room();
+                    self.menus.message = Some(tr(message).into_owned());
+                    break;
+                }
+            }
+        }
+    }
+
     fn host_room(&mut self) {
+        if self.internet.is_some() { return; }
+        match self.prepare_host_adventure() {
+            Ok(prepared) => self.hosting_adventure = Some(prepared),
+            Err(error) => {
+                self.menus.message = Some(error);
+                return;
+            }
+        }
         let name = match self.settings.room_name.trim() {
             "" => tf("{}'s room", &[&self.nickname()]),
             name => name.to_owned(),
         };
         let password = self.menus.room_password.clone();
-        match zakuro_core::room::Server::start(self.settings.room_port, &name, &password, 16) {
-            Ok(server) => {
+        match zakuro_core::room::Server::host(self.settings.room_port, &name, &password, 16, &self.nickname()) {
+            Ok((server, room)) => {
                 let address = format!("127.0.0.1:{}", server.port());
                 // what the others type to come in, from the network or this computer
                 self.room_addresses = zakuro_core::room::local_address().map(|ip| ("This network".to_owned(), format!("{ip}:{}", server.port()))).into_iter().collect();
                 self.room_addresses.push(("This computer".to_owned(), address.clone()));
                 self.room_server = Some(server);
-                self.join_room(&address);
-                if self.room.is_none() {
-                    self.room_server = None;
-                }
+                self.enter_room(room);
             }
-            Err(error) => self.menus.message = Some(tf("Cannot host on port {} ({})", &[&self.settings.room_port, &error])),
+            Err(error) => {
+                self.hosting_adventure = None;
+                self.menus.message = Some(tf("Cannot host on port {} ({})", &[&self.settings.room_port, &error]));
+            }
         }
     }
 
     /// joins the room at address.
     fn join_room(&mut self, address: &str) {
+        if self.internet.is_some() { return; }
         let password = self.menus.room_password.clone();
         match zakuro_core::room::Connection::join(address.trim(), &self.nickname(), &password) {
-            Ok(room) => {
-                self.speed_up_held = false;
-                self.speed_up_latched = false;
-                self.room = Some(room);
-                self.link_room();
-            }
+            Ok(room) => self.enter_room(room),
             Err(error) => self.menus.message = Some(tf("Cannot join room ({})", &[&error])),
+        }
+    }
+
+    fn enter_room(&mut self, room: zakuro_core::room::Connection) {
+        self.speed_up_held = false;
+        self.speed_up_latched = false;
+        self.reset_coop_session();
+        self.adv_host_lock = None;
+        self.adv_host = None;
+        self.adv_guest = None;
+        self.adv_commit_worker = None;
+        self.adv_known_peers.clear();
+        self.adv_guest_last_hello = None;
+        self.adv_guest_failed_toast_shown = false;
+        self.active_adventure = None;
+        self.active_solo_export = None;
+        self.pending_coop_packets.clear();
+        self.menus.adventure_sync = None;
+        let is_host = room.is_host();
+        let host_mac = room.host_mac();
+        let self_mac = room.mac();
+        self.room = Some(room);
+
+        if is_host {
+            let prepared = self.hosting_adventure.take().map(Ok).unwrap_or_else(|| self.prepare_host_adventure());
+            match prepared {
+                Ok((meta, bundle, host_lock)) => {
+                    let is_lan = self.room_server.is_some();
+                    let adv_dir = self.adventures.savedata_dir(&meta.id);
+                    let session_id = next_session_id();
+                    self.adv_host_lock = Some(host_lock);
+                    self.active_adventure = Some(ActiveAdventure {
+                        id: meta.id.clone(),
+                        name: meta.name.clone(),
+                        savedata_dir: adv_dir.clone(),
+                        is_host: true,
+                        revision: meta.revision,
+                        session_id,
+                    });
+                    self.adv_host = Some(albw_adventure::AdventureHostSender::new(bundle, is_lan));
+                    self.adv_commit_worker = Some(albw_adventure::SaveCommitWorker::spawn(self.adventures.clone()));
+                    self.menus.adventure_sync = Some(menus::AdventureSyncView {
+                        adventure_name: meta.name,
+                        kind: menus::AdventureSyncKind::Synced,
+                    });
+                    let running_albw = self.game.as_ref().and_then(|g| {
+                        let is_albw = g.system.title.as_ref().is_some_and(|t| t.program_id() == ALBW_EUR_PROGRAM_ID);
+                        let same_dir = g.system.services.fs.savedata_override() == Some(adv_dir.as_path());
+                        (is_albw && !same_dir).then(|| g.path.clone())
+                    });
+                    if let Some(rom) = running_albw {
+                        if let Some(game) = &mut self.game {
+                            if game.system.services.fs.has_dirty_savedata() {
+                                let _ = game.system.services.fs.force_commit_savedata();
+                            }
+                        }
+                        if let Err(error) = self.play(&rom) {
+                            self.menus.message = Some(error);
+                        }
+                    } else {
+                        self.link_room();
+                    }
+                }
+                Err(error) => {
+                    self.leave_room();
+                    self.menus.message = Some(error);
+                }
+            }
+        } else if let Some(expected_host) = host_mac {
+            let running_albw = self.game.as_ref().and_then(|g| {
+                g.system
+                    .title
+                    .as_ref()
+                    .is_some_and(|t| t.program_id() == ALBW_EUR_PROGRAM_ID)
+                    .then(|| g.path.clone())
+            });
+            self.pending_guest_rom = running_albw;
+            if self.pending_guest_rom.is_some() {
+                self.stop_game_preserving_room();
+            }
+            let session_id = next_session_id();
+            let mut receiver = albw_adventure::AdventureGuestReceiver::new(expected_host, session_id, self.adventures.clone());
+            receiver.set_self_mac(self_mac);
+            let now = Instant::now();
+            let initial = receiver.retry(now);
+            if let Some(conn) = &self.room {
+                for msg in initial {
+                    if let Some(bytes) = msg.encode_adv1() {
+                        let _ = conn.send_coop(bytes);
+                    }
+                }
+            }
+            self.adv_guest_last_hello = Some(now);
+            self.adv_guest = Some(receiver);
+            self.menus.adventure_sync = Some(menus::AdventureSyncView {
+                adventure_name: String::new(),
+                kind: menus::AdventureSyncKind::WaitingHost,
+            });
+            self.menus.toast = Some(("Syncing adventure…".to_owned(), now));
+        } else {
+            self.leave_room();
+            self.menus.message = Some(tr("Could not retrieve the save.").into_owned());
+        }
+        self.refresh_adventure_view();
+    }
+
+    // A room change can happen in the F1 menu, without another emulated
+    // frame to clear the old peers, pending events and sender identity.
+    fn reset_coop_session(&mut self) {
+        self.companion_hud.clear();
+        self.menus.life_hud = Default::default();
+        self.menus.boss_banner = None;
+        self.prev_hook_counters = None;
+        if let Some(game) = self.game.as_mut().filter(|game| {
+            game.system.title.as_ref().is_some_and(|title| title.program_id() == ALBW_EUR_PROGRAM_ID)
+        }) {
+            self.coop.stop(&mut game.system.memory);
+        } else {
+            self.coop.forget();
         }
     }
 
     /// leaves the room, and closes it when it is this program's.
     fn leave_room(&mut self) {
-        self.companion_hud.clear();
+        let leaving_guest_adv_id = self
+            .active_adventure
+            .as_ref()
+            .filter(|a| !a.is_host)
+            .map(|a| a.id.clone());
+        self.flush_host_adventure();
+        let was_coop_game = self.active_adventure.is_some() && self.game.is_some();
+        self.internet = None;
+        self.menus.internet = None;
+        self.hosting_adventure = None;
+        self.adv_host = None;
+        self.adv_guest = None;
+        self.adv_commit_worker = None;
+        self.adv_known_peers.clear();
+        self.adv_guest_last_hello = None;
+        self.adv_guest_failed_toast_shown = false;
+        self.active_adventure = None;
+        self.pending_guest_rom = None;
+        self.pending_coop_packets.clear();
+        self.menus.adventure_sync = None;
+        self.reset_coop_session();
         self.dlp_guest = None;
         self.room = None;
         self.room_server = None;
-        if let Some(game) = &mut self.game {
+        if was_coop_game {
+            self.back_to_library();
+        } else if let Some(game) = &mut self.game {
             game.system.room = None;
+        }
+        self.adv_host_lock = None;
+        self.pending_guest_copy = leaving_guest_adv_id
+            .as_deref()
+            .and_then(|id| self.adventures.last_valid_guest_copy_for(id))
+            .or_else(|| self.adventures.last_valid_guest_copy());
+        self.adventures.cleanup_stale_sessions(None, Duration::from_secs(7 * 24 * 3600));
+        self.refresh_adventure_view();
+    }
+
+    fn shutdown(&mut self) {
+        self.leave_room();
+        if let Some(game) = &mut self.game {
+            let _ = game.system.services.fs.force_commit_savedata();
+        }
+        self.game = None;
+        self.adv_commit_worker = None;
+    }
+
+    fn personal_savedata_dir(&self) -> Option<PathBuf> {
+        self.data_dir.as_deref().map(albw_save_target_dir)
+    }
+
+    fn desired_savedata_override(&self) -> Option<PathBuf> {
+        if let Some(adv) = &self.active_adventure {
+            Some(adv.savedata_dir.clone())
+        } else if let Some(solo) = &self.active_solo_export {
+            Some(self.adventures.solo_export_savedata_dir(&solo.id))
+        } else {
+            None
+        }
+    }
+
+    fn is_coop_adventure_ready(&self) -> bool {
+        let Some(room) = &self.room else { return true };
+        if room.is_host() {
+            return true;
+        }
+        self.adv_guest.as_ref().is_some_and(|g| g.mounted_dir().is_some()) && self.active_adventure.is_some()
+    }
+
+    fn albw_rom_path(&self) -> Option<PathBuf> {
+        if let Some(game) = self.game.as_ref().filter(|g| g.system.title.as_ref().is_some_and(|t| t.program_id() == ALBW_EUR_PROGRAM_ID)) {
+            return Some(game.path.clone());
+        }
+        if let Some(path) = &self.pending_guest_rom {
+            return Some(path.clone());
+        }
+        if let Some(game) = self.library.games.iter().find(|g| g.program_id == ALBW_EUR_PROGRAM_ID && g.problem.is_none()) {
+            return Some(game.path.clone());
+        }
+        self.options.rom.as_deref().map(PathBuf::from)
+    }
+
+    fn stop_game_preserving_room(&mut self) {
+        if let Some(game) = &mut self.game {
+            if game.system.services.fs.has_dirty_savedata() {
+                let _ = game.system.services.fs.force_commit_savedata();
+            }
+        }
+        self.preview = preview::Preview::default();
+        self.pack_loading = None;
+        self.game = None;
+        self.coop.forget();
+        self.prev_hook_counters = None;
+        self.menus.life_hud = Default::default();
+        self.menus.boss_banner = None;
+        self.overlay_corner = None;
+        if let Some(audio) = &self.audio {
+            audio.clear();
+        }
+        self.audio_gated = false;
+        self.keyboard.release();
+    }
+
+    fn prepare_host_adventure(
+        &mut self,
+    ) -> Result<(albw_adventure::AdventureMeta, albw_adventure::SaveBundle, albw_adventure::AdventureLock), String> {
+        let id = match self.selected_adventure_id.clone() {
+            Some(id) if self.adventures.load_meta(&id).is_ok() => id,
+            _ => {
+                let meta = self.adventures.create_empty(&tr("Shared adventure"))?;
+                self.selected_adventure_id = Some(meta.id.clone());
+                self.settings.last_adventure_id = Some(meta.id.clone());
+                self.settings.save();
+                meta.id
+            }
+        };
+        let host_lock = self.adventures.acquire_host_lock(&id)?;
+        if let Some(_restored_rev) = self.adventures.recover_adventure(&id)? {
+            self.menus.toast = Some(("Adventure restored from backup.".to_owned(), Instant::now()));
+        }
+        let bundle = self.adventures.package_adventure(&id)?;
+        let meta = bundle.meta.clone();
+        self.refresh_adventure_view();
+        Ok((meta, bundle, host_lock))
+    }
+
+    fn apply_host_commit_result(
+        &mut self,
+        res: Result<(albw_adventure::AdventureMeta, albw_adventure::SaveBundle), String>,
+        show_success_toast: bool,
+    ) {
+        let now = Instant::now();
+        match res {
+            Ok((meta, bundle)) => {
+                if let Some(active) = &mut self.active_adventure {
+                    if active.id == meta.id {
+                        active.revision = meta.revision;
+                    }
+                }
+                let outbound = self.adv_host.as_mut().map(|h| h.set_bundle(bundle)).unwrap_or_default();
+                if let Some(room) = &self.room {
+                    for msg in outbound {
+                        if let Some(bytes) = msg.encode_adv1() {
+                            let _ = room.send_coop(bytes);
+                        }
+                    }
+                }
+                if show_success_toast {
+                    self.menus.toast = Some(("Shared save updated.".to_owned(), now));
+                }
+                self.refresh_adventure_view();
+            }
+            Err(err) => {
+                log::error!("shared save commit failed: {err}");
+                let msg = tr("Shared save failed to update.").into_owned();
+                self.menus.toast = Some((msg.clone(), now));
+                self.menus.message = Some(msg);
+            }
+        }
+    }
+
+    fn submit_host_adventure_commit(&mut self) {
+        let Some(adv) = self.active_adventure.clone().filter(|a| a.is_host) else { return };
+        let submitted = self
+            .adv_commit_worker
+            .as_ref()
+            .is_some_and(|w| w.submit(adv.id.clone(), adv.savedata_dir.clone(), adv.session_id.clone()));
+        if !submitted {
+            log::error!("shared save commit worker unavailable; falling back to synchronous commit");
+            self.adv_commit_worker = Some(albw_adventure::SaveCommitWorker::spawn(self.adventures.clone()));
+            let res = self.adventures.commit_revision(&adv.id, &adv.savedata_dir, &adv.session_id);
+            self.apply_host_commit_result(res, true);
+        }
+    }
+
+    fn flush_host_adventure(&mut self) {
+        if let Some(worker) = self.adv_commit_worker.take() {
+            for res in worker.drain_and_join() {
+                self.apply_host_commit_result(res, false);
+            }
+        }
+        let Some(adv) = self.active_adventure.clone().filter(|a| a.is_host) else { return };
+        let mut needs_commit = false;
+        let mut force_err = None;
+        if let Some(game) = &mut self.game {
+            if game.system.services.fs.has_dirty_savedata() {
+                if let Err(err) = game.system.services.fs.force_commit_savedata() {
+                    force_err = Some(err);
+                }
+            }
+            if game.system.services.fs.take_savedata_commit().is_some() {
+                needs_commit = true;
+            }
+        }
+        if let Some(err) = force_err {
+            log::error!("final host savedata flush failed: {err}");
+            let msg = tr("Shared save failed to update.").into_owned();
+            self.menus.toast = Some((msg.clone(), Instant::now()));
+            self.menus.message = Some(msg);
+        }
+        if needs_commit {
+            let res = self.adventures.commit_revision(&adv.id, &adv.savedata_dir, &adv.session_id);
+            self.apply_host_commit_result(res, false);
+        }
+    }
+
+    fn refresh_adventure_view(&mut self) {
+        let personal_slots = match self.personal_savedata_dir() {
+            Some(dir) => [0u8, 1, 2].map(|i| dir.join(format!("Save_{i}.bin")).is_file()),
+            None => [false; 3],
+        };
+        let map_entry = |m: albw_adventure::AdventureMeta| menus::AdventureEntryView {
+            empty: m.files.is_empty(),
+            updated: format_unix_ago(m.updated_unix),
+            id: m.id,
+            name: m.name,
+        };
+        let adventures = self.adventures.list().into_iter().map(map_entry).collect();
+        let solo_exports = self.adventures.list_solo_exports().into_iter().map(map_entry).collect();
+        self.menus.adventure_view = menus::AdventureLobbyView {
+            adventures,
+            solo_exports,
+            selected_id: self.selected_adventure_id.clone(),
+            active_solo_name: self.active_solo_export.as_ref().map(|s| s.name.clone()),
+            can_continue_solo: self.pending_guest_copy.as_ref().map(|g| g.name.clone()),
+            personal_slots,
+        };
+    }
+
+    fn continue_adventure_solo(&mut self) -> Result<albw_adventure::AdventureMeta, String> {
+        let target_adv_id = self
+            .active_adventure
+            .as_ref()
+            .filter(|a| !a.is_host)
+            .map(|a| a.id.clone())
+            .or_else(|| self.pending_guest_copy.as_ref().map(|g| g.adventure_id.clone()));
+        let copy = target_adv_id
+            .as_deref()
+            .and_then(|id| self.adventures.last_valid_guest_copy_for(id))
+            .or_else(|| self.pending_guest_copy.clone())
+            .or_else(|| self.adventures.last_valid_guest_copy())
+            .ok_or_else(|| tr("No local adventure copy available to continue in solo.").into_owned())?;
+        if self.room.is_some() {
+            self.leave_room();
+        }
+        let meta = self.adventures.export_solo_copy(&copy.savedata_dir, &copy.name, Some(&copy.adventure_id))?;
+        self.active_solo_export = Some(meta.clone());
+        self.refresh_adventure_view();
+        self.menus.toast = Some(("Adventure copied for solo play.".to_owned(), Instant::now()));
+        if let Some(rom) = self.albw_rom_path() {
+            self.play(&rom)?;
+        }
+        Ok(meta)
+    }
+
+    fn launch_solo_export(&mut self, id: &str) -> Result<(), String> {
+        let meta = self
+            .adventures
+            .list_solo_exports()
+            .into_iter()
+            .find(|m| m.id == id)
+            .ok_or_else(|| "Solo copy not found.".to_owned())?;
+        if self.room.is_some() {
+            self.leave_room();
+        }
+        self.active_solo_export = Some(meta);
+        self.refresh_adventure_view();
+        if let Some(rom) = self.albw_rom_path() {
+            self.play(&rom)?;
+        }
+        Ok(())
+    }
+
+    fn poll_adventure(&mut self) {
+        let Some(room) = &self.room else {
+            self.pending_coop_packets.clear();
+            return;
+        };
+        let now = Instant::now();
+        let raw = room.take_coop();
+        let mut adv_in = Vec::new();
+        for (from, bytes) in raw {
+            if albw_coop::is_adventure_frame(&bytes) {
+                if let Some(msg) = albw_adventure::AdventureMsg::decode_adv1(&bytes) {
+                    adv_in.push((from, msg));
+                }
+            } else {
+                self.pending_coop_packets.push((from, bytes));
+            }
+        }
+
+        let mut outbound: Vec<albw_adventure::AdventureMsg> = Vec::new();
+        let mut newly_mounted: Option<albw_adventure::GuestCopyInfo> = None;
+        let mut newly_cached: Option<albw_adventure::GuestCopyInfo> = None;
+        let mut commit_toast = false;
+        let mut commit_err = false;
+        let mut sync_failed_toast = false;
+
+        if let Some(host) = &mut self.adv_host {
+            let own = room.mac();
+            let is_lan = self.room_server.is_some();
+            let current_peers: BTreeSet<Mac> = room.members().into_iter().map(|m| m.mac).filter(|&m| m != own).collect();
+            for &mac in &current_peers {
+                if self.adv_known_peers.insert(mac) {
+                    outbound.extend(host.on_peer_admitted(mac, is_lan));
+                }
+            }
+            let departed: Vec<Mac> = self.adv_known_peers.iter().copied().filter(|m| !current_peers.contains(m)).collect();
+            for mac in departed {
+                self.adv_known_peers.remove(&mac);
+                host.on_peer_disconnected(mac);
+            }
+            for (from, msg) in adv_in {
+                outbound.extend(host.on_msg(from, msg, now));
+            }
+            outbound.extend(host.poll(now));
+            if let Some(worker) = &self.adv_commit_worker {
+                while let Some(res) = worker.poll() {
+                    match res {
+                        Ok((meta, bundle)) => {
+                            if let Some(active) = &mut self.active_adventure {
+                                active.revision = meta.revision;
+                            }
+                            outbound.extend(host.set_bundle(bundle));
+                            commit_toast = true;
+                        }
+                        Err(err) => {
+                            log::error!("shared save commit failed: {err}");
+                            commit_err = true;
+                        }
+                    }
+                }
+            }
+        } else if let Some(guest) = &mut self.adv_guest {
+            if let Some(host_mac) = room.host_mac() {
+                guest.set_expected_host(host_mac);
+            }
+            for (from, msg) in adv_in {
+                outbound.extend(guest.on_msg(from, msg, now));
+            }
+            outbound.extend(guest.poll(now));
+            let progress = guest.progress();
+            if matches!(progress.state, albw_adventure::GuestSyncState::WaitingManifest)
+                && self.adv_guest_last_hello.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(2))
+            {
+                self.adv_guest_last_hello = Some(now);
+                outbound.extend(guest.retry(now));
+            }
+            newly_mounted = guest.take_mounted();
+            newly_cached = guest.take_cached_update();
+            let progress = guest.progress();
+            let kind = match &progress.state {
+                albw_adventure::GuestSyncState::Idle => menus::AdventureSyncKind::Idle,
+                albw_adventure::GuestSyncState::WaitingManifest => menus::AdventureSyncKind::WaitingHost,
+                albw_adventure::GuestSyncState::Downloading => {
+                    let frac = if progress.chunk_count > 0 {
+                        progress.received_chunks as f32 / progress.chunk_count as f32
+                    } else {
+                        0.0
+                    };
+                    menus::AdventureSyncKind::Downloading {
+                        fraction: frac,
+                        received_bytes: progress.received_bytes,
+                        total_bytes: progress.total_bytes,
+                    }
+                }
+                albw_adventure::GuestSyncState::Verifying => menus::AdventureSyncKind::Verifying,
+                albw_adventure::GuestSyncState::Mounted { .. } => menus::AdventureSyncKind::Synced,
+                albw_adventure::GuestSyncState::Failed(err) => {
+                    if !self.adv_guest_failed_toast_shown {
+                        self.adv_guest_failed_toast_shown = true;
+                        sync_failed_toast = true;
+                    }
+                    menus::AdventureSyncKind::Failed(err.clone())
+                }
+            };
+            self.menus.adventure_sync = Some(menus::AdventureSyncView {
+                adventure_name: progress.name,
+                kind,
+            });
+        }
+
+        for msg in outbound {
+            if let Some(bytes) = msg.encode_adv1() {
+                let _ = room.send_coop(bytes);
+            }
+        }
+
+        if commit_toast {
+            self.menus.toast = Some(("Shared save updated.".to_owned(), now));
+            self.refresh_adventure_view();
+        } else if commit_err {
+            let msg = tr("Shared save failed to update.").into_owned();
+            self.menus.toast = Some((msg.clone(), now));
+            self.menus.message = Some(msg);
+        }
+        if sync_failed_toast {
+            self.menus.toast = Some(("Could not retrieve the save.".to_owned(), now));
+        }
+        if let Some(copy) = newly_cached {
+            self.pending_guest_copy = Some(copy.clone());
+            if let Some(active) = &mut self.active_adventure {
+                if active.id == copy.adventure_id {
+                    active.revision = copy.revision;
+                }
+            }
+            self.refresh_adventure_view();
+        }
+        if let Some(copy) = newly_mounted {
+            self.pending_guest_copy = Some(copy.clone());
+            self.active_adventure = Some(ActiveAdventure {
+                id: copy.adventure_id.clone(),
+                name: copy.name.clone(),
+                savedata_dir: copy.savedata_dir.clone(),
+                is_host: false,
+                revision: copy.revision,
+                session_id: copy.session_id.clone(),
+            });
+            self.menus.toast = Some(("Adventure synced.".to_owned(), now));
+            self.refresh_adventure_view();
+            if let Some(rom) = self.pending_guest_rom.take().or_else(|| self.albw_rom_path()) {
+                if let Err(error) = self.play(&rom) {
+                    self.menus.message = Some(error);
+                }
+            }
         }
     }
 
     /// Download Play as a guest: hears the offers in the room while no game
     /// runs, and starts the child once the host's game begins.
     fn download_play(&mut self) {
+        if self.internet.is_some() { self.dlp_guest = None; return; }
         let Some(room) = self.room.as_ref().filter(|_| self.game.is_none()) else {
             self.dlp_guest = None;
             return;
@@ -3068,14 +3956,25 @@ impl App {
         Ok(path)
     }
 
-    /// the file of a slot of the running game's saved states.
     fn state_path(&self, slot: u8) -> Option<PathBuf> {
         let program_id = self.game.as_ref()?.system.title.as_ref()?.program_id();
-        Some(self.data_dir.as_ref()?.join("states").join(format!("{program_id:016X}")).join(format!("{slot}.state")))
+        resolve_state_path(
+            self.data_dir.as_deref()?,
+            &self.adventures,
+            program_id,
+            slot,
+            self.active_solo_export.as_ref().map(|s| s.id.as_str()),
+            self.room.is_some() || self.active_adventure.is_some(),
+        )
     }
 
-    /// saves the running game's state to the slot chosen.
     fn save_state(&mut self) {
+        if self.room.is_some() {
+            let msg = tr("Savestates are disabled during shared co-op adventures to protect progress.").into_owned();
+            self.menus.toast = Some((msg.clone(), Instant::now()));
+            self.menus.message = Some(msg);
+            return;
+        }
         let slot = self.menus.slot;
         let Some(path) = self.state_path(slot) else { return };
         let Some(game) = &mut self.game else { return };
@@ -3083,10 +3982,7 @@ impl App {
         let saved = game.system.save_state().and_then(|bytes| {
             let parent = path.parent().expect("a state's file is in a folder");
             std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-            // written beside it first, a state cut short never takes the
-            // place of a whole one
-            let partial = path.with_extension("state.new");
-            std::fs::write(&partial, &bytes).and_then(|()| std::fs::rename(&partial, &path)).map_err(|error| error.to_string())
+            zakuro_core::services::host_archive::write_file_atomic(&path, &bytes).map_err(|error| error.to_string())
         });
         match saved {
             Ok(()) => {
@@ -3095,19 +3991,28 @@ impl App {
             }
             Err(error) => self.menus.message = Some(tf("Save failed ({})", &[&error])),
         }
-        // the time it took is not the game's to make up
         self.next_frame = Instant::now();
     }
 
     fn load_state_from_path(&mut self, path: &Path) -> Result<(), String> {
+        if self.room.is_some() {
+            let msg = tr("Savestates are disabled during shared co-op adventures to protect progress.").into_owned();
+            self.menus.toast = Some((msg.clone(), Instant::now()));
+            return Err(msg);
+        }
+        let albw = self.program_id() == Some(ALBW_EUR_PROGRAM_ID);
         let Some(game) = &mut self.game else { return Err("no game running".to_owned()) };
         let bytes = std::fs::read(path).map_err(|error| tf("Cannot open {} ({})", &[&path.display(), &error]))?;
+        let previous_player = albw.then(|| albw_native::AlbwSnapshot::read(&mut game.system.memory).player_ptr);
         game.system.load_state(&bytes).map_err(|error| tf("Load failed ({})", &[&error]))?;
+        if let Some(player) = previous_player {
+            albw_world::clear_external_wallet_delta(player);
+        }
         self.preview = preview::Preview::default();
         log::info!("loaded the state from {}", path.display());
         self.menus.menu_open = false;
         self.overlay_corner = None;
-        self.coop.forget();
+        self.coop.after_savestate();
         self.prev_hook_counters = None;
         self.menus.life_hud = Default::default();
         self.menus.boss_banner = None;
@@ -3120,6 +4025,12 @@ impl App {
 
     /// loads the running game's state from the slot chosen.
     fn load_state(&mut self) {
+        if self.room.is_some() {
+            let msg = tr("Savestates are disabled during shared co-op adventures to protect progress.").into_owned();
+            self.menus.toast = Some((msg.clone(), Instant::now()));
+            self.menus.message = Some(msg);
+            return;
+        }
         let slot = self.menus.slot;
         let Some(path) = self.state_path(slot) else { return };
         match self.load_state_from_path(&path) {
@@ -3157,7 +4068,7 @@ impl App {
             self.menus.cheats_open = false;
             self.speed_up_latched = false;
         }
-        self.menus.speed_name = self.settings.speed_up.name();
+        self.menus.speed_up = self.settings.speed_up;
         self.menus.speed_key = menus::key_name(self.settings.speed_up_key);
         self.menus.touch_status = self.gamepads.touch_status();
         // when the slot chosen was saved to, while the menu shows it
@@ -3198,7 +4109,7 @@ impl App {
                     nickname: member.nickname.clone(),
                     mac: member.mac,
                     you: member.mac == own,
-                    host: member.mac[3..] == [0, 0, 1],
+                    host: Some(member.mac) == connection.host_mac(),
                     colour: None,
                     doing: if member.game.is_empty() { tr("In the menus").into_owned() } else { member.game.clone() },
                     drawn: false,
@@ -3224,13 +4135,15 @@ impl App {
                 view
             };
             menus::RoomView {
+                internet: self.internet.is_some(),
                 name: connection.room().to_owned(),
                 addresses: if self.room_server.is_some() { self.room_addresses.clone() } else { Vec::new() },
                 download_play: self.dlp_guest.as_ref().map(|guest| download_play_view(guest, &members, &self.library)),
                 members: members.iter().map(card).collect(),
-                most: 16,
+                most: if self.internet.is_some() { 3 } else { 16 },
                 port: self.room_server.as_ref().map(|server| server.port()),
                 coop_note,
+                adventure: self.menus.adventure_sync.clone(),
             }
         });
         let cheats = self.game.as_ref().filter(|_| self.menus.cheats_open).map(|game| {
@@ -3394,6 +4307,7 @@ impl App {
                 actions.extend(menus.keyboard(ui.ctx(), request));
             }
             actions.extend(menus.compiler_offer(ui.ctx()));
+            menus.overlay_feedback(ui.ctx(), &mut actions);
             menus.message(ui.ctx());
         });
         if panel_open != initial_panel_open {
@@ -3443,6 +4357,7 @@ impl App {
             Err(PresentError::OutOfDate) => self.redraw_again = 2,
             Err(error) => {
                 log::error!("presentation failed: {error}");
+                self.shutdown();
                 event_loop.exit();
             }
         }
@@ -3511,14 +4426,14 @@ impl App {
                     json!({
                         "nickname": m.nickname,
                         "mac": fmt_mac(m.mac),
-                        "host": m.mac[3..] == [0, 0, 1],
+                        "host": Some(m.mac) == conn.host_mac(),
                         "you": m.mac == own,
                     })
                 })
                 .collect();
             json!({
                 "open": conn.open(),
-                "hosting": self.room_server.is_some(),
+                "hosting": conn.is_host(),
                 "port": self.room_server.as_ref().map(|s| s.port()),
                 "name": conn.room(),
                 "members": members,
@@ -3557,10 +4472,64 @@ impl App {
             "boss_kind": b.arena.boss_kind,
         }))));
         map.insert("message".into(), json!(self.menus.message));
+        let adventure_json = self.playtest_adventure_json();
         map.insert("room".into(), json!(room));
+        map.insert("adventure".into(), adventure_json);
         map.insert("albw".into(), json!(albw));
         map.insert("peers".into(), json!(peers));
         playtest::ok_json(map)
+    }
+
+    fn playtest_adventure_json(&self) -> serde_json::Value {
+        use serde_json::json;
+        let savedata_override = self
+            .game
+            .as_ref()
+            .and_then(|g| g.system.services.fs.savedata_override())
+            .map(|p| p.display().to_string());
+        let active = self.active_adventure.as_ref().map(|a| {
+            json!({
+                "id": a.id,
+                "name": a.name,
+                "is_host": a.is_host,
+                "revision": a.revision,
+                "savedata_dir": a.savedata_dir.display().to_string(),
+            })
+        });
+        let sync = self.adv_guest.as_ref().map(|g| {
+            let p = g.progress();
+            let state = match &p.state {
+                albw_adventure::GuestSyncState::Idle => "idle",
+                albw_adventure::GuestSyncState::WaitingManifest => "waiting_manifest",
+                albw_adventure::GuestSyncState::Downloading => "downloading",
+                albw_adventure::GuestSyncState::Verifying => "verifying",
+                albw_adventure::GuestSyncState::Mounted { .. } => "mounted",
+                albw_adventure::GuestSyncState::Failed(_) => "failed",
+            };
+            json!({
+                "state": state,
+                "adventure_id": p.adventure_id,
+                "name": p.name,
+                "revision": p.revision,
+                "received_bytes": p.received_bytes,
+                "total_bytes": p.total_bytes,
+                "received_chunks": p.received_chunks,
+                "chunk_count": p.chunk_count,
+                "spoofed_count": g.spoofed_count,
+            })
+        });
+        json!({
+            "selected_id": self.selected_adventure_id,
+            "ready": self.is_coop_adventure_ready(),
+            "active": active,
+            "sync": sync,
+            "solo_export": self.active_solo_export.as_ref().map(|s| json!({ "id": s.id, "name": s.name })),
+            "has_guest_copy": self.pending_guest_copy.is_some(),
+            "guest_copy_revision": self.pending_guest_copy.as_ref().map(|g| g.revision),
+            "guest_copy_dir": self.pending_guest_copy.as_ref().map(|g| g.savedata_dir.display().to_string()),
+            "savedata_override": savedata_override,
+            "host_active_transfers": self.adv_host.as_ref().map_or(0, |h| h.active_transfers()),
+        })
     }
 
     fn playtest_probe_json(&mut self, include: Option<&[String]>) -> serde_json::Value {
@@ -3614,7 +4583,7 @@ impl App {
     }
 
     fn poll_playtest(&mut self, event_loop: &ActiveEventLoop) {
-        use playtest::{Command, RoomAction, ScreenshotTarget};
+        use playtest::{AdventureAction, Command, RoomAction, ScreenshotTarget};
         use serde_json::json;
 
         let Some(mut bridge) = self.playtest.take() else { return };
@@ -3811,15 +4780,38 @@ impl App {
                         if !snap.in_game || snap.player_ptr == 0 {
                             let _ = reply.send(playtest::err_json("Link is not in game"));
                         } else {
-                            let clamped = rupees.min(9999);
-                            albw_native::write_u16(&mut game.system.memory, snap.player_ptr + albw_native::OFF_PLAYER_RUPEES, clamped);
-                            let _ = reply.send(json!({ "ok": true, "rupees": clamped }));
+                            // Use the Essentials path so a test edit is not sent as loot.
+                            let tools = albw_native::AlbwEnhancements::default();
+                            if tools.set_rupees(&mut game.system.memory, &snap, rupees) {
+                                let _ = reply.send(json!({ "ok": true, "rupees": rupees.min(albw_native::MAX_RUPEES) }));
+                            } else {
+                                let _ = reply.send(playtest::err_json("could not update rupees"));
+                            }
                         }
                     } else {
                         let _ = reply.send(playtest::err_json("no game running"));
                     }
                 }
                 Command::Room { action, address, port, name, password } => match action {
+                    RoomAction::OnlineHost | RoomAction::OnlineJoin => {
+                        self.menus.message = None;
+                        self.start_internet((action == RoomAction::OnlineJoin).then(|| address.unwrap_or_default()));
+                        let _ = reply.send(json!({"ok":self.internet.is_some(),"error":self.menus.message}));
+                    }
+                    RoomAction::OnlineStatus => {
+                        // Only the opt-in local playtest socket needs the invitation.
+                        let v = self.menus.internet.as_ref();
+                        let _ = reply.send(json!({"ok":true, "connected":self.room.is_some() && self.internet.is_some(),
+                            "code":v.map(|v| &v.code), "pending":v.map(|v| &v.pending), "ping":v.map(|v| &v.ping),
+                            "error":self.menus.message}));
+                    }
+                    RoomAction::OnlineAccept | RoomAction::OnlineRefuse => {
+                        let pending = self.menus.internet.as_ref().and_then(|v| v.pending.first());
+                        if let (Some(s), Some((id,_))) = (&self.internet, pending) {
+                            s.send(online::Control::Decide(*id, action == RoomAction::OnlineAccept));
+                        }
+                        let _ = reply.send(json!({"ok":pending.is_some()}));
+                    }
                     RoomAction::Host => {
                         if let Some(p) = port {
                             self.settings.room_port = p;
@@ -3858,7 +4850,183 @@ impl App {
                         let _ = reply.send(json!({ "ok": true }));
                     }
                 },
+                Command::Adventure { action, id, name, slot } => match action {
+                    AdventureAction::List => {
+                        let adventures: Vec<_> = self.adventures.list().into_iter().map(|m| json!({
+                            "id": m.id, "name": m.name, "revision": m.revision, "updated_unix": m.updated_unix, "files": m.files.len()
+                        })).collect();
+                        let solo_exports: Vec<_> = self.adventures.list_solo_exports().into_iter().map(|m| json!({
+                            "id": m.id, "name": m.name, "revision": m.revision, "updated_unix": m.updated_unix
+                        })).collect();
+                        let _ = reply.send(json!({
+                            "ok": true,
+                            "selected_id": self.selected_adventure_id,
+                            "adventures": adventures,
+                            "solo_exports": solo_exports,
+                        }));
+                    }
+                    AdventureAction::Create => {
+                        let title = name.unwrap_or_else(|| "Shared adventure".to_owned());
+                        match self.adventures.create_empty(&title) {
+                            Ok(meta) => {
+                                self.selected_adventure_id = Some(meta.id.clone());
+                                self.settings.last_adventure_id = Some(meta.id.clone());
+                                self.settings.save();
+                                self.refresh_adventure_view();
+                                let _ = reply.send(json!({ "ok": true, "id": meta.id, "name": meta.name, "revision": meta.revision }));
+                            }
+                            Err(e) => {
+                                let _ = reply.send(playtest::err_json(e));
+                            }
+                        }
+                    }
+                    AdventureAction::Import => {
+                        let title = name.unwrap_or_else(|| "Shared adventure".to_owned());
+                        match self.personal_savedata_dir() {
+                            Some(personal) => match self.adventures.import_from_personal(&title, &personal, slot) {
+                                Ok(meta) => {
+                                    self.selected_adventure_id = Some(meta.id.clone());
+                                    self.settings.last_adventure_id = Some(meta.id.clone());
+                                    self.settings.save();
+                                    self.refresh_adventure_view();
+                                    let _ = reply.send(json!({ "ok": true, "id": meta.id, "name": meta.name, "revision": meta.revision }));
+                                }
+                                Err(e) => {
+                                    let _ = reply.send(playtest::err_json(e));
+                                }
+                            },
+                            None => {
+                                let _ = reply.send(playtest::err_json("no personal savedata directory"));
+                            }
+                        }
+                    }
+                    AdventureAction::Select => {
+                        if let Some(target_id) = id {
+                            if self.adventures.load_meta(&target_id).is_ok() {
+                                self.selected_adventure_id = Some(target_id.clone());
+                                self.settings.last_adventure_id = Some(target_id.clone());
+                                self.settings.save();
+                                self.refresh_adventure_view();
+                                let _ = reply.send(json!({ "ok": true, "selected_id": target_id }));
+                            } else {
+                                let _ = reply.send(playtest::err_json("adventure not found"));
+                            }
+                        } else {
+                            self.selected_adventure_id = None;
+                            self.settings.last_adventure_id = None;
+                            self.settings.save();
+                            self.refresh_adventure_view();
+                            let _ = reply.send(json!({ "ok": true, "selected_id": serde_json::Value::Null }));
+                        }
+                    }
+                    AdventureAction::Rename => match (id, name) {
+                        (Some(target_id), Some(new_name)) => match self.adventures.rename(&target_id, &new_name) {
+                            Ok(meta) => {
+                                self.refresh_adventure_view();
+                                let _ = reply.send(json!({ "ok": true, "id": meta.id, "name": meta.name }));
+                            }
+                            Err(e) => {
+                                let _ = reply.send(playtest::err_json(e));
+                            }
+                        },
+                        _ => {
+                            let _ = reply.send(playtest::err_json("id and name required"));
+                        }
+                    },
+                    AdventureAction::Duplicate => match id {
+                        Some(target_id) => {
+                            let copy_name = name.unwrap_or_else(|| "Shared adventure (2)".to_owned());
+                            match self.adventures.duplicate(&target_id, &copy_name) {
+                                Ok(meta) => {
+                                    self.refresh_adventure_view();
+                                    let _ = reply.send(json!({ "ok": true, "id": meta.id, "name": meta.name }));
+                                }
+                                Err(e) => {
+                                    let _ = reply.send(playtest::err_json(e));
+                                }
+                            }
+                        }
+                        None => {
+                            let _ = reply.send(playtest::err_json("id required"));
+                        }
+                    },
+                    AdventureAction::Delete => match id {
+                        Some(target_id) => {
+                            if self.active_adventure.as_ref().is_some_and(|a| a.id == target_id) {
+                                let _ = reply.send(playtest::err_json("adventure is currently active"));
+                            } else {
+                                match self.adventures.delete(&target_id) {
+                                    Ok(()) => {
+                                        if self.selected_adventure_id.as_deref() == Some(target_id.as_str()) {
+                                            self.selected_adventure_id = None;
+                                            self.settings.last_adventure_id = None;
+                                            self.settings.save();
+                                        }
+                                        self.refresh_adventure_view();
+                                        let _ = reply.send(json!({ "ok": true }));
+                                    }
+                                    Err(e) => {
+                                        let _ = reply.send(playtest::err_json(e));
+                                    }
+                                }
+                            }
+                        }
+                        None => {
+                            let _ = reply.send(playtest::err_json("id required"));
+                        }
+                    },
+                    AdventureAction::ContinueSolo => match self.continue_adventure_solo() {
+                        Ok(meta) => {
+                            let _ = reply.send(json!({ "ok": true, "id": meta.id, "name": meta.name }));
+                        }
+                        Err(e) => {
+                            let _ = reply.send(playtest::err_json(e));
+                        }
+                    },
+                    AdventureAction::PlaySoloExport => match id {
+                        Some(target_id) => match self.launch_solo_export(&target_id) {
+                            Ok(()) => {
+                                let _ = reply.send(json!({ "ok": true, "id": target_id }));
+                            }
+                            Err(e) => {
+                                let _ = reply.send(playtest::err_json(e));
+                            }
+                        },
+                        None => {
+                            let _ = reply.send(playtest::err_json("id required"));
+                        }
+                    },
+                    AdventureAction::ReturnToPersonal => {
+                        if self.room.is_some() {
+                            self.leave_room();
+                        }
+                        let rom = self.albw_rom_path();
+                        self.active_solo_export = None;
+                        self.refresh_adventure_view();
+                        if let Some(rom) = rom {
+                            match self.play(&rom) {
+                                Ok(()) => {
+                                    let _ = reply.send(json!({ "ok": true }));
+                                }
+                                Err(e) => {
+                                    let _ = reply.send(playtest::err_json(e));
+                                }
+                            }
+                        } else {
+                            let _ = reply.send(json!({ "ok": true }));
+                        }
+                    }
+                    AdventureAction::Status => {
+                        let _ = reply.send(json!({ "ok": true, "adventure": self.playtest_adventure_json() }));
+                    }
+                },
                 Command::LoadState { slot } => {
+                    if self.room.is_some() {
+                        let msg = tr("Savestates are disabled during shared co-op adventures to protect progress.").into_owned();
+                        self.menus.toast = Some((msg.clone(), Instant::now()));
+                        let _ = reply.send(playtest::err_json(msg));
+                        continue;
+                    }
                     if !(1..=9).contains(&slot) {
                         let _ = reply.send(playtest::err_json("slot must be 1..=9"));
                         continue;
@@ -3885,11 +5053,16 @@ impl App {
                     }
                     self.menus.slot = slot;
                     self.menus.message = None;
+                    let saved_path = self.state_path(slot);
                     self.save_state();
                     if let Some(err) = self.menus.message.take() {
                         let _ = reply.send(playtest::err_json(err));
                     } else {
-                        let _ = reply.send(json!({ "ok": true, "slot": slot }));
+                        let _ = reply.send(json!({
+                            "ok": true,
+                            "slot": slot,
+                            "path": saved_path.map(|p| p.display().to_string()),
+                        }));
                     }
                 }
                 Command::LoadStateFile { path } => match self.load_state_from_path(Path::new(&path)) {
@@ -4045,6 +5218,7 @@ impl App {
                 Command::Quit => {
                     self.stop = true;
                     let _ = reply.send(json!({ "ok": true }));
+                    self.shutdown();
                     event_loop.exit();
                     break;
                 }
@@ -4165,6 +5339,26 @@ fn set_backend_vsync(backend: &mut Backend, vsync: bool) {
 /// keeps the renderer kind referenced even when a backend feature is off.
 const _: RendererKind = RendererKind::Software;
 
+fn resolve_state_path(
+    data_dir: &Path,
+    adventures: &albw_adventure::AdventureStore,
+    program_id: u64,
+    slot: u8,
+    active_solo_id: Option<&str>,
+    in_coop: bool,
+) -> Option<PathBuf> {
+    if in_coop {
+        return None;
+    }
+    let pid = format!("{program_id:016X}");
+    let file = format!("{slot}.state");
+    if let Some(solo_id) = active_solo_id {
+        Some(adventures.solo_export_states_dir(solo_id).join(pid).join(file))
+    } else {
+        Some(data_dir.join("states").join(pid).join(file))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4270,5 +5464,26 @@ mod tests {
         assert_eq!(shared_mods_data_dir(Some(isolated.to_str().unwrap()), Some(&isolated)).as_deref(), Some(isolated.as_path()));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn solo_export_quicksave_paths_are_isolated_from_personal_and_siblings() {
+        let data = std::env::temp_dir().join(format!("zakuro_state_paths_{}", std::process::id()));
+        let adventures = albw_adventure::AdventureStore::new(&data.join("user"));
+        let pid = ALBW_EUR_PROGRAM_ID;
+
+        let personal = resolve_state_path(&data, &adventures, pid, 8, None, false).unwrap();
+        assert_eq!(personal, data.join("states").join(format!("{pid:016X}")).join("8.state"));
+
+        let copy_a = resolve_state_path(&data, &adventures, pid, 8, Some("solo-copy-a"), false).unwrap();
+        let copy_b = resolve_state_path(&data, &adventures, pid, 8, Some("solo-copy-b"), false).unwrap();
+        assert_ne!(copy_a, personal);
+        assert_ne!(copy_b, personal);
+        assert_ne!(copy_a, copy_b);
+        assert!(copy_a.starts_with(adventures.solo_export_states_dir("solo-copy-a")));
+        assert!(copy_b.starts_with(adventures.solo_export_states_dir("solo-copy-b")));
+
+        assert!(resolve_state_path(&data, &adventures, pid, 8, None, true).is_none());
+        assert!(resolve_state_path(&data, &adventures, pid, 8, Some("solo-copy-a"), true).is_none());
     }
 }

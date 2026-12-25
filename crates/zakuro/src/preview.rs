@@ -27,6 +27,11 @@ impl Preview {
         self.dirty = true;
     }
 
+    fn clear_poll(&mut self) {
+        self.loading = None;
+        self.next_poll = None;
+    }
+
     fn request(&mut self, in_menu: bool, wardrobe: bool, equipped: bool) -> Option<bool> {
         if !in_menu {
             *self = Self::default();
@@ -94,6 +99,8 @@ impl App {
         if let Err(e) = restored {
             log::error!("Failed to restore preview: {e}");
             self.paused = true;
+            self.coop.forget();
+            self.preview.clear_poll();
             self.menus.message = Some("Preview could not be restored. The game has been paused.".into());
             return;
         }
@@ -135,5 +142,14 @@ mod tests {
         p.textures();
         assert_eq!(p.request(true, false, true), Some(true));
         assert_eq!(p.request(true, false, true), None);
+    }
+
+    #[test]
+    fn clear_poll_stops_pending_preview_retries() {
+        let mut p = Preview::default();
+        p.next_poll = Some(std::time::Instant::now());
+        p.clear_poll();
+        assert!(p.loading.is_none());
+        assert!(p.next_poll.is_none());
     }
 }

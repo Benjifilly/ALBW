@@ -1,5 +1,20 @@
 # Changelog
 
+## ALBW 0.3.0
+
+### Shared adventures
+
+- Create, import and resume an adventure as the host. Guests sync before playing and receive new saves in the background. After a session, guests can keep an independent solo copy.
+- Share rupees, Ravio tools, Maiamai donations and dungeon keys. Your current health, stamina, outfit and controls stay personal.
+- Keep quicksaves separate across solo copies. During co-op the host saves at a weathervane. The client can recover from an interrupted save and prevents two hosts from writing the same adventure.
+- Fix a crash when the third player enters an area. Improve high-frame-rate rendering of terrain and vegetation and refresh the frame-rate and speed indicators.
+
+### Compatibility
+
+Update the whole group together. This version uses LAN room version 5 and co-op protocol 20. Back up your user folder, then allow the native hooks to refresh before joining. Source builds can use **Library → Recompile again**. Some story events and cutscenes remain local.
+
+The public Windows ZIP supports solo and LAN play. The optional Internet module remains in private testing.
+
 ## ALBW 0.2.5
 
 ### Interface languages

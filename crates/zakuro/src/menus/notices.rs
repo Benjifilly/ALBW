@@ -1,4 +1,4 @@
-//! Short co-op messages drawn directly over the playfield, above the hearts.
+//! In-game notices, frame rate and speed indicators.
 use std::time::{Duration, Instant};
 
 use egui::{pos2, vec2, Color32, Context, Id, LayerId, Order, Painter, Pos2, Rect, Shape, Stroke, StrokeKind};
@@ -6,7 +6,7 @@ use zakuro_core::room::Mac;
 
 use crate::albw_life::{Life, Notice};
 use crate::albw_native::AlbwSnapshot;
-use crate::{i18n::Lang as Language, theme};
+use crate::{i18n::Lang as Language, settings::SpeedUp, theme};
 
 #[derive(PartialEq, Eq, Debug)]
 enum Message {
@@ -151,7 +151,6 @@ impl LifeHud {
         let font = theme::hud(size * (screen.width() * 0.63 / probe.size().x.max(1.0)).clamp(0.65, 1.0));
 
         let gold = Color32::from_rgb(255, 219, 97);
-        let outline = Color32::from_rgb(48, 28, 14);
         let radius = (size * 0.095).max(1.0);
         let width = screen.width() * 0.86;
         let line = |text: String, color, max: f32| {
@@ -171,13 +170,72 @@ impl LifeHud {
             }
             let at = pos2(x, bottom - text.size().y);
             x += text.size().x;
-            p.galley_with_override_text_color(at + vec2(0.0, radius * 1.65), text.clone(), outline);
-            for i in 0..12 {
-                let offset = egui::Vec2::angled(i as f32 * std::f32::consts::TAU / 12.0) * radius;
-                p.galley_with_override_text_color(at + offset, text.clone(), outline);
-            }
-            p.galley(at, text, cream);
+            outlined_text(&p, at, text, radius);
         }
+    }
+}
+
+fn outlined_text(p: &Painter, at: Pos2, text: std::sync::Arc<egui::Galley>, radius: f32) {
+    let outline = Color32::from_rgb(48, 28, 14);
+    p.galley_with_override_text_color(at + vec2(0.0, radius * 1.65), text.clone(), outline);
+    for i in 0..12 {
+        let offset = egui::Vec2::angled(i as f32 * std::f32::consts::TAU / 12.0) * radius;
+        p.galley_with_override_text_color(at + offset, text.clone(), outline);
+    }
+    p.galley(at, text, Color32::from_rgb(255, 248, 219));
+}
+
+fn speed_label(speed: SpeedUp, language: Language) -> String {
+    use Language::*;
+    match speed.factor() {
+        None => crate::i18n::lookup(language, "Max").to_owned(),
+        Some(factor) => {
+            let label = format!("×{factor}");
+            match language {
+                French | Spanish | German | Italian | Portuguese | Dutch | Russian => label.replace('.', ","),
+                _ => label,
+            }
+        }
+    }
+}
+
+/// Keep both readings on one right edge. When FPS is hidden the multiplier
+/// takes the first line, so it never leaves a gap or jumps with digit count.
+pub(super) fn performance_hud(ctx: &Context, top: f32, fps: Option<f32>, speed: Option<SpeedUp>) {
+    let fps = fps.filter(|rate| *rate > 0.0 && rate.is_finite());
+    if fps.is_none() && speed.is_none() {
+        return;
+    }
+    let screen = ctx.content_rect();
+    let size = (screen.width() * 0.022).clamp(17.0, 23.0);
+    let p = ctx.layer_painter(LayerId::new(Order::Foreground, Id::new("performance_hud")));
+    let cream = Color32::from_rgb(255, 248, 219);
+    let gold = Color32::from_rgb(255, 219, 97);
+    let right = screen.right() - 15.0;
+    let mut y = screen.top() + top;
+    let radius = size * 0.075;
+    if let Some(fps) = fps {
+        let number = p.layout_no_wrap(format!("{fps:.0}"), theme::hud(size), cream);
+        let unit = p.layout_no_wrap("FPS".into(), theme::hud(size * 0.62), gold);
+        let height = number.size().y;
+        let x = right - unit.size().x;
+        outlined_text(&p, pos2(x - size * 0.23 - number.size().x, y), number, radius);
+        outlined_text(&p, pos2(x, y + (height - unit.size().y) * 0.78), unit, radius * 0.84);
+        // Account for the shadow below the digits and the next line's outline.
+        y += height + radius * 2.65 + 2.0;
+    }
+    if let Some(speed) = speed {
+        let text = p.layout_no_wrap(speed_label(speed, crate::i18n::current()), theme::hud(size), cream);
+        let at = pos2(right - text.size().x, y);
+        let center = at + vec2(-size * 0.58, text.size().y * 0.51);
+        // Draw the fast-forward symbol without relying on a font's media glyphs.
+        for offset in [-0.46, 0.0] {
+            let c = center + vec2(size * offset, 0.0);
+            let triangle = |r: f32| vec![c + vec2(-r, -1.32 * r), c + vec2(r, 0.0), c + vec2(-r, 1.32 * r)];
+            p.add(Shape::convex_polygon(triangle(size * 0.31), DARK, Stroke::NONE));
+            p.add(Shape::convex_polygon(triangle(size * 0.19), gold, Stroke::NONE));
+        }
+        outlined_text(&p, at, text, radius);
     }
 }
 
@@ -229,11 +287,97 @@ pub(super) fn toast(ctx: &Context, text: &str, top: Option<f32>, age: f32, left:
     p.galley(rect.center() - label.rect.center().to_vec2(), label, theme::TEXT);
 }
 
+pub(super) fn sync_toast(ctx: &Context, text: &str, fraction: Option<f32>, top: Option<f32>) {
+    let screen = ctx.content_rect();
+    let p = ctx.layer_painter(LayerId::new(Order::Tooltip, Id::new("adventure_sync_notice")));
+    let mut job = egui::text::LayoutJob::simple(
+        text.to_owned(),
+        theme::semibold(13.0),
+        theme::TEXT,
+        (screen.width() - 96.0).clamp(1.0, 420.0),
+    );
+    job.wrap.max_rows = 1;
+    job.wrap.overflow_character = Some('…');
+    job.halign = egui::Align::Center;
+    let label = p.layout_job(job);
+    let bar_h = if fraction.is_some() { 10.0 } else { 0.0 };
+    let width = (label.size().x + 56.0).max(200.0).min((screen.width() - 32.0).max(120.0));
+    let height = label.size().y + 16.0 + bar_h;
+    let y = match top {
+        Some(inset) => screen.top() + inset + height * 0.5,
+        None => screen.bottom() - 24.0 - height * 0.5,
+    };
+    let rect = Rect::from_center_size(pos2(screen.center().x, y), vec2(width, height));
+    p.rect_filled(rect.expand(1.8), 16, DARK);
+    p.rect(rect, 14, theme::tint(52, 29, 17, 244), Stroke::new(1.2, GOLD), StrokeKind::Inside);
+    for side in [-1.0, 1.0] {
+        diamond(&p, rect.center() + vec2(side * (width * 0.5 - 14.0), 0.0), 2.5, 4.0, LIGHT);
+    }
+    let text_center_y = if fraction.is_some() { rect.top() + 8.0 + label.size().y * 0.5 } else { rect.center().y };
+    p.galley(pos2(rect.center().x, text_center_y) - label.rect.center().to_vec2(), label, theme::TEXT);
+    if let Some(frac) = fraction {
+        let track = Rect::from_min_max(
+            pos2(rect.left() + 26.0, rect.bottom() - 10.0),
+            pos2(rect.right() - 26.0, rect.bottom() - 6.0),
+        );
+        p.rect_filled(track, 2.0, DARK);
+        let filled = Rect::from_min_max(
+            track.min,
+            pos2(track.left() + track.width() * frac.clamp(0.0, 1.0), track.bottom()),
+        );
+        if filled.width() > 0.5 {
+            p.rect_filled(filled, 2.0, LIGHT);
+        }
+    }
+    ctx.request_repaint_after(Duration::from_millis(120));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     const A: Mac = [2, 0, 0, 0, 0, 1];
     const B: Mac = [2, 0, 0, 0, 0, 2];
+
+    #[test]
+    fn fast_forward_labels_follow_the_selected_speed_and_language() {
+        assert_eq!(SpeedUp::ALL.map(|s| speed_label(s, Language::French)), ["×1,5", "×2", "×3", "×4", "Max"]);
+        assert_eq!(speed_label(SpeedUp::Times1_5, Language::English), "×1.5");
+        assert_eq!(speed_label(SpeedUp::Unlimited, Language::Japanese), "最大");
+    }
+
+    #[test]
+    fn fast_forward_uses_the_first_free_line() {
+        let ctx = Context::default();
+        theme::install(&ctx, Vec::new());
+        for width in [320.0, 1920.0] {
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(width, 240.0));
+            let bounds = |fps, speed, label: &str| {
+                let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+                let frame = ctx.run_ui(input, |_| performance_hud(&ctx, 14.0, fps, speed));
+                let mut area = Rect::NOTHING;
+                for shape in &frame.shapes {
+                    if let Shape::Text(text) = &shape.shape {
+                        if text.galley.text() == label {
+                            area = area.union(text.galley.rect.translate(text.pos.to_vec2()));
+                        }
+                    }
+                }
+                frame.drop_without_applying_deltas();
+                area
+            };
+            let speed = Some(SpeedUp::Times3);
+            let solo = bounds(None, speed, "×3");
+            let stacked = bounds(Some(120.0), speed, "×3");
+            let number = bounds(Some(120.0), speed, "120");
+            assert!(solo.is_positive() && stacked.is_positive() && number.is_positive());
+            assert!(screen.contains_rect(solo) && screen.contains_rect(stacked));
+            assert_eq!(solo.right(), stacked.right());
+            assert_eq!(solo.top(), number.top());
+            assert!(stacked.top() > number.bottom(), "{stacked:?} overlaps {number:?}");
+            assert_eq!(bounds(Some(0.0), speed, "×3"), solo);
+            assert_eq!(bounds(Some(120.0), None, "×3"), Rect::NOTHING);
+        }
+    }
 
     fn name(id: Mac) -> String {
         if id == A { "Benji" } else { "Luna" }.into()

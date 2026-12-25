@@ -57,7 +57,10 @@ With a source ZIP, extract into a fresh folder. Keep the old copy until your sav
 | The caption still says Interpreter | Check that recompilation finished, enable native execution and try **Library → Recompile again**. |
 | Room is missing | Use **Join by address** with the host's address and port. Check that the host opened the room and both PCs are on the same LAN. |
 | Joined, but nobody is visible | Check the region, client revision, native mode and current area on both machines. Inspect **F3** for connected peers. |
-| Players drift apart after a transition | Regroup outside the area, re-enter together or restart from compatible in-game saves. Avoid loading an individual state during co-op. |
+| Incompatible room | Update everyone to the same build. v0.3.0 uses LAN version 5 and co-op protocol 20. |
+| F5 or F8 is unavailable | The host saves at a weathervane during co-op. Quicksaves are available in solo play. |
+| Internet module is unavailable | The standard Windows package supports solo and LAN. Internet play is in private testing. |
+| Players drift apart after a transition | Regroup outside the area and re-enter together. If needed, rejoin the host’s last saved adventure. |
 | Window opens with graphics problems | Update the GPU driver. For a diagnostic run try `.\ALBW.exe --renderer gl --rasterizer software`. |
 
 If a problem persists, [open an issue](https://github.com/Benjifilly/ALBW/issues/new/choose) with the revision, symptoms and minimal reproduction steps. Omit personal paths, IP addresses, saves and game data.

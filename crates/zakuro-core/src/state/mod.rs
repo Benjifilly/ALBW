@@ -15,11 +15,15 @@ use crate::cheats::Overwrote;
 use crate::cro::CroManager;
 use crate::kernel::Kernel;
 use crate::memory::MapState;
-use crate::services::fs::SavedFile;
+use crate::services::fs::{
+    normalize_lexical, path_is_under, same_lexical_path, FileBacking, FsState, OpenFile,
+    SavedFile, ARCHIVE_SAVEDATA,
+};
 use crate::services::ServiceState;
 use crate::{GuestMemory, Pacing, System, HISTORY_LENGTH};
 
 const MAGIC: &[u8; 8] = b"ZAKUROST";
+const SCOPE_MAGIC: &[u8; 8] = b"ZKSCOPE1";
 /// what a state holds changes from one version to the next.
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -147,6 +151,10 @@ impl System {
         for memory in [&phys.fcram, &phys.vram, &phys.dsp_ram, &phys.axi_wram] {
             section(&mut out, memory);
         }
+        if let Some(scope) = active_savedata_scope(&self.services.fs) {
+            out.extend_from_slice(SCOPE_MAGIC);
+            section(&mut out, scope.as_bytes());
+        }
         Ok(out)
     }
 
@@ -169,6 +177,19 @@ impl System {
         let state = reader.section()?;
         let saved: Saved = postcard::from_bytes(&state).map_err(|error| format!("the state could not be read, {error}"))?;
         let memories = [reader.section()?, reader.section()?, reader.section()?, reader.section()?];
+        let saved_scope = if reader.0.is_empty() {
+            None
+        } else {
+            if reader.take(SCOPE_MAGIC.len())? != SCOPE_MAGIC {
+                return Err("the saved state has an unsupported trailer".into());
+            }
+            let scope_bytes = reader.section()?;
+            if !reader.0.is_empty() {
+                return Err("the saved state has unexpected trailing data".into());
+            }
+            let scope = String::from_utf8(scope_bytes).map_err(|_| "the saved state scope is invalid".to_owned())?;
+            Some(scope)
+        };
         let phys = &self.memory.phys;
         let sizes = [phys.fcram.len(), phys.vram.len(), phys.dsp_ram.len(), phys.axi_wram.len()];
         if memories.iter().zip(sizes).any(|(memory, size)| memory.len() != size) {
@@ -180,6 +201,8 @@ impl System {
             let file = file.open((&images, &layers)).ok_or("an open file of the state reads from no image of the game's")?;
             files.insert(handle, file);
         }
+        validate_savedata_scope(saved_scope.as_deref(), active_savedata_scope(&self.services.fs).as_deref())?;
+        self.validate_savedata_paths(&saved.services.fs, &files)?;
 
         // all of it read, the console takes it
         let phys = &mut self.memory.phys;
@@ -190,8 +213,20 @@ impl System {
         self.cpu = saved.cpu;
         self.kernel = saved.kernel;
         let user_dir = std::mem::take(&mut self.services.fs.user_dir);
+        let savedata_override = self.services.fs.savedata_override.clone();
+        let savedata_dirty = self.services.fs.savedata_dirty;
+        let savedata_dirty_paths = std::mem::take(&mut self.services.fs.savedata_dirty_paths);
+        let savedata_revision = self.services.fs.savedata_revision;
+        let savedata_commit_pending = self.services.fs.savedata_commit_pending;
+        let savedata_format_path = self.services.fs.savedata_format_path.clone();
         self.services = saved.services;
         self.services.fs.user_dir = user_dir;
+        self.services.fs.savedata_override = savedata_override;
+        self.services.fs.savedata_dirty = savedata_dirty;
+        self.services.fs.savedata_dirty_paths = savedata_dirty_paths;
+        self.services.fs.savedata_revision = savedata_revision;
+        self.services.fs.savedata_commit_pending = savedata_commit_pending;
+        self.services.fs.savedata_format_path = savedata_format_path;
         self.services.fs.files = files;
         // the computer's camera on while the state has a camera capturing
         crate::services::cam::capturing(self);
@@ -238,6 +273,105 @@ impl System {
         self.prefetch_aborts.clear();
         self.undefined_seen.clear();
         Ok(())
+    }
+
+    fn validate_savedata_paths(
+        &self,
+        saved_fs: &FsState,
+        files: &std::collections::HashMap<u32, OpenFile>,
+    ) -> Result<(), String> {
+        let user_dir = &self.services.fs.user_dir;
+        let coop_root = user_dir.join("coop");
+        match &self.services.fs.savedata_override {
+            Some(active_root) => {
+                for archive in saved_fs.archives.values() {
+                    if archive.id == ARCHIVE_SAVEDATA {
+                        let ok = archive
+                            .host
+                            .as_ref()
+                            .is_some_and(|host| same_lexical_path(host.root(), active_root));
+                        if !ok {
+                            return Err("the saved state references a different savedata archive".into());
+                        }
+                    }
+                }
+                let extdata_root = user_dir.join("extdata");
+                let system_save_root = user_dir.join("nand/system-save");
+                let sdmc_root = user_dir.join("sdmc");
+                for file in files.values() {
+                    if let FileBacking::Host(path) = &file.backing {
+                        let allowed = path_is_under(path, active_root)
+                            || path_is_under(path, &extdata_root)
+                            || path_is_under(path, &system_save_root)
+                            || path_is_under(path, &sdmc_root);
+                        if !allowed {
+                            return Err("the saved state references host storage outside the active adventure".into());
+                        }
+                    }
+                }
+            }
+            None => {
+                for archive in saved_fs.archives.values() {
+                    if archive.id == ARCHIVE_SAVEDATA
+                        && archive
+                            .host
+                            .as_ref()
+                            .is_some_and(|host| path_is_under(host.root(), &coop_root))
+                    {
+                        return Err("the saved state references a co-op adventure savedata archive".into());
+                    }
+                }
+                for file in files.values() {
+                    if let FileBacking::Host(path) = &file.backing {
+                        if path_is_under(path, &coop_root) {
+                            return Err("the saved state references a co-op adventure file".into());
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn active_savedata_scope(fs: &FsState) -> Option<String> {
+    let active_root = fs.savedata_override.as_ref()?;
+    let norm_root = normalize_lexical(active_root);
+    let norm_user = normalize_lexical(&fs.user_dir);
+    if !norm_user.as_os_str().is_empty() && path_is_under(&norm_root, &norm_user) {
+        let user_count = norm_user.components().count();
+        let rel: Vec<String> = norm_root
+            .components()
+            .skip(user_count)
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        return Some(format!("rel:{}", rel.join("/")));
+    }
+    let parts: Vec<String> = norm_root
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    Some(format!("abs:{}", parts.join("/")))
+}
+
+fn same_scope(a: &str, b: &str) -> bool {
+    #[cfg(windows)]
+    {
+        a.eq_ignore_ascii_case(b)
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
+fn validate_savedata_scope(saved: Option<&str>, active: Option<&str>) -> Result<(), String> {
+    match (saved, active) {
+        (None, None) => Ok(()),
+        (Some(a), Some(b)) if same_scope(a, b) => Ok(()),
+        (None, Some(_)) => Err("the saved state belongs to personal saves, not the active copy".into()),
+        (Some(_), None) => Err("the saved state belongs to an isolated copy, not personal saves".into()),
+        (Some(_), Some(_)) => Err("the saved state belongs to a different save copy".into()),
     }
 }
 
@@ -349,5 +483,109 @@ mod tests {
         assert!(system.load_state(&state).is_err());
         assert!(system.load_state(b"nothing").is_err());
         assert_eq!(system.cpu.regs[0], 5);
+    }
+
+    #[test]
+    fn load_state_preserves_override_and_rejects_cross_archive_paths() {
+        use crate::services::fs::{OpenArchive, OpenFile, FileBacking, ARCHIVE_SAVEDATA};
+        use crate::services::host_archive::HostArchive;
+
+        let base = std::env::temp_dir().join("zakuro-test-state");
+        let user = base.join("user");
+        let personal = user.join("savedata/00040000000EC400");
+        let adv_a = user.join("coop/adventures/a/savedata/00040000000EC400");
+        let adv_b = user.join("coop/adventures/b/savedata/00040000000EC400");
+
+        let (mut solo, _) = system_with_thread();
+        solo.services.fs.user_dir = user.clone();
+        solo.services.fs.archives.insert(
+            1,
+            OpenArchive { id: ARCHIVE_SAVEDATA, ncch_path: None, host: Some(HostArchive::at(&personal)) },
+        );
+        solo.services.fs.files.insert(
+            1,
+            OpenFile { path: "/Save_0.bin".into(), backing: FileBacking::Host(personal.join("Save_0.bin")) },
+        );
+        let personal_state = solo.save_state().unwrap();
+
+        let (mut coop_a, _) = system_with_thread();
+        coop_a.services.fs.user_dir = user.clone();
+        coop_a.services.fs.set_savedata_override(Some(adv_a.clone())).unwrap();
+        coop_a.services.fs.archives.insert(
+            1,
+            OpenArchive { id: ARCHIVE_SAVEDATA, ncch_path: None, host: Some(HostArchive::at(&adv_a)) },
+        );
+        coop_a.services.fs.files.insert(
+            1,
+            OpenFile { path: "/Save_0.bin".into(), backing: FileBacking::Host(adv_a.join("Save_0.bin")) },
+        );
+        let adv_a_state = coop_a.save_state().unwrap();
+
+        coop_a.cpu.regs[0] = 42;
+        assert!(coop_a.load_state(&personal_state).is_err());
+        assert_eq!(coop_a.cpu.regs[0], 42);
+        assert_eq!(coop_a.services.fs.savedata_override(), Some(adv_a.as_path()));
+
+        coop_a.load_state(&adv_a_state).unwrap();
+        assert_eq!(coop_a.services.fs.savedata_override(), Some(adv_a.as_path()));
+
+        let (mut coop_b, _) = system_with_thread();
+        coop_b.services.fs.user_dir = user.clone();
+        coop_b.services.fs.set_savedata_override(Some(adv_b.clone())).unwrap();
+        assert!(coop_b.load_state(&adv_a_state).is_err());
+        assert_eq!(coop_b.services.fs.savedata_override(), Some(adv_b.as_path()));
+
+        solo.cpu.regs[0] = 99;
+        assert!(solo.load_state(&adv_a_state).is_err());
+        assert_eq!(solo.cpu.regs[0], 99);
+        assert_eq!(solo.services.fs.savedata_override(), None);
+    }
+
+    #[test]
+    fn load_state_rejects_cross_profile_even_without_open_save_handles() {
+        let base = std::env::temp_dir().join("zakuro-test-state-scope");
+        let user = base.join("user");
+        let copy_a = user.join("coop/solo_exports/solo-a/savedata/00040000000EC400");
+        let copy_b = user.join("coop/solo_exports/solo-b/savedata/00040000000EC400");
+
+        let (mut personal, _) = system_with_thread();
+        personal.services.fs.user_dir = user.clone();
+        personal.cpu.regs[1] = 11;
+        let personal_state = personal.save_state().unwrap();
+
+        let (mut solo_a, _) = system_with_thread();
+        solo_a.services.fs.user_dir = user.clone();
+        solo_a.services.fs.set_savedata_override(Some(copy_a.clone())).unwrap();
+        solo_a.cpu.regs[1] = 22;
+        let state_a = solo_a.save_state().unwrap();
+
+        let (mut solo_b, _) = system_with_thread();
+        solo_b.services.fs.user_dir = user.clone();
+        solo_b.services.fs.set_savedata_override(Some(copy_b.clone())).unwrap();
+        solo_b.cpu.regs[1] = 33;
+        let state_b = solo_b.save_state().unwrap();
+
+        assert!(solo_a.load_state(&personal_state).is_err());
+        assert_eq!(solo_a.cpu.regs[1], 22);
+        assert!(solo_a.load_state(&state_b).is_err());
+        assert_eq!(solo_a.cpu.regs[1], 22);
+        assert!(personal.load_state(&state_a).is_err());
+        assert_eq!(personal.cpu.regs[1], 11);
+        assert!(solo_b.load_state(&state_a).is_err());
+        assert_eq!(solo_b.cpu.regs[1], 33);
+
+        personal.cpu.regs[1] = 0;
+        personal.load_state(&personal_state).unwrap();
+        assert_eq!(personal.cpu.regs[1], 11);
+
+        solo_a.cpu.regs[1] = 0;
+        solo_a.load_state(&state_a).unwrap();
+        assert_eq!(solo_a.cpu.regs[1], 22);
+        assert_eq!(solo_a.services.fs.savedata_override(), Some(copy_a.as_path()));
+
+        solo_b.cpu.regs[1] = 0;
+        solo_b.load_state(&state_b).unwrap();
+        assert_eq!(solo_b.cpu.regs[1], 33);
+        assert_eq!(solo_b.services.fs.savedata_override(), Some(copy_b.as_path()));
     }
 }

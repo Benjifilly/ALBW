@@ -1010,6 +1010,8 @@ pub struct Settings {
     pub room_address: String,
     pub room_name: String,
     pub room_port: u16,
+    #[serde(default)]
+    pub last_adventure_id: Option<String>,
 }
 
 impl Default for Settings {
@@ -1070,6 +1072,7 @@ impl Default for Settings {
             room_address: String::new(),
             room_name: String::new(),
             room_port: zakuro_core::room::DEFAULT_PORT,
+            last_adventure_id: None,
         }
     }
 }
