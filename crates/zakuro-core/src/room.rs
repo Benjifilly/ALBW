@@ -41,6 +41,19 @@ const KEEPALIVE_INTERVAL_MS: u32 = 3_000;
 #[cfg(target_os = "linux")]
 const KEEPALIVE_PROBES: u32 = 3;
 
+const MAX_NICKNAME_CHARS: usize = 32;
+const MAX_GAME_NAME_CHARS: usize = 64;
+
+fn sanitize_text(raw: &str, max_chars: usize) -> String {
+    raw.trim()
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(*c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+        .take(max_chars)
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
 /// what a room answers a program looking for rooms on its network, on the
 /// UDP port of the same number as its own.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -82,7 +95,11 @@ pub fn find_rooms(ports: &[u16], wait: Duration) -> Vec<Found> {
     while let Some(left) = until.checked_duration_since(Instant::now()).filter(|left| !left.is_zero()) {
         let _ = socket.set_read_timeout(Some(left));
         let Ok((length, from)) = socket.recv_from(&mut buffer) else { break };
-        let Ok(beacon) = postcard::from_bytes::<Beacon>(&buffer[..length]) else { continue };
+        let Ok(mut beacon) = postcard::from_bytes::<Beacon>(&buffer[..length]) else { continue };
+        if beacon.port == 0 {
+            continue;
+        }
+        beacon.name = sanitize_text(&beacon.name, MAX_GAME_NAME_CHARS);
         // a room of this computer's answers twice, once as itself
         let host = if from.ip().is_loopback() || Some(from.ip()) == own { IpAddr::V4(Ipv4Addr::LOCALHOST) } else { from.ip() };
         let address = SocketAddr::new(host, beacon.port).to_string();
@@ -575,12 +592,21 @@ fn answer_probes(socket: &UdpSocket, port: u16, seats: &Mutex<Seats>, stop: &Ato
 /// the nickname a newcomer goes by: its own, or with a number after it when
 /// someone in the room has it already.
 fn free_nickname(taken: &[(Member, Outgoing)], wanted: &str) -> String {
-    let wanted = if wanted.trim().is_empty() { "Player" } else { wanted.trim() };
+    let cleaned = sanitize_text(wanted, MAX_NICKNAME_CHARS);
+    let wanted = if cleaned.is_empty() { "Player" } else { cleaned.as_str() };
     let used = |name: &str| taken.iter().any(|(member, _)| member.nickname == name);
     if !used(wanted) {
         return wanted.to_owned();
     }
-    (2..).map(|n| format!("{wanted} {n}")).find(|name| !used(name)).unwrap_or_default()
+    (2..)
+        .map(|n| {
+            let suffix = format!(" {n}");
+            // Reserve room for the ASCII suffix without splitting a UTF-8 character.
+            let prefix: String = wanted.chars().take(MAX_NICKNAME_CHARS - suffix.len()).collect();
+            format!("{}{suffix}", prefix.trim_end())
+        })
+        .find(|name| !used(name))
+        .unwrap_or_default()
 }
 
 /// a member's time in the room, from its hello to its leaving.
@@ -677,8 +703,9 @@ fn seat(mut stream: TcpStream, address: String, seats: &Mutex<Seats>, stop: &Ato
                     ToRoom::Packet { to, .. } => room.queue_frame(frame, Some(to), Some(mac), &mut dropped),
                     ToRoom::Coop(_) => room.queue_frame(frame, None, Some(mac), &mut dropped),
                     ToRoom::Playing(game) => {
+                        let clean_game = sanitize_text(&game, MAX_GAME_NAME_CHARS);
                         if let Some((member, _)) = room.taken.iter_mut().find(|(member, _)| member.mac == mac) {
-                            member.game = game;
+                            member.game = clean_game;
                         }
                         room.announce_into(&mut dropped);
                     }
@@ -1083,6 +1110,19 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_names_stay_within_the_character_limit() {
+        let server = Server::start(0, "twins", "", 4).unwrap();
+        let address = format!("127.0.0.1:{}", server.port());
+        let long = "É".repeat(MAX_NICKNAME_CHARS);
+        let short = "É".repeat(MAX_NICKNAME_CHARS - 2);
+        let _first = Connection::join(&address, &long, "").unwrap();
+        let _second = Connection::join(&address, &long, "").unwrap();
+        let _third = Connection::join(&address, &long, "").unwrap();
+        let names: Vec<_> = server.members().into_iter().map(|member| member.nickname).collect();
+        assert_eq!(names, [long, format!("{short} 2"), format!("{short} 3")]);
+    }
+
+    #[test]
     fn two_of_one_name_both_come_in_and_the_room_is_found() {
         let server = Server::start(0, "twins", "", 4).unwrap();
         let address = format!("127.0.0.1:{}", server.port());
@@ -1266,5 +1306,32 @@ mod tests {
             }
             _ => panic!("expected incompatible version refusal"),
         }
+    }
+
+    #[test]
+    fn lan_room_sanitizes_control_and_bidi_text_and_ignores_post_join_hello() {
+        let (server, host) = Server::host(0, "test", "pw", 4, "Host").unwrap();
+        let addr = format!("127.0.0.1:{}", server.port());
+        let guest = Connection::join(&addr, "  Li\u{202e}nk\n\t".repeat(10).as_str(), "pw").unwrap();
+        let long_game = format!("\u{202e}ALBW\r\n{}", "x".repeat(200));
+        guest.playing(&long_game);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let guest_member = loop {
+            if let Some(m) = host.members().into_iter().find(|m| m.mac == guest.mac() && !m.game.is_empty()) {
+                break m;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for sanitized member update");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert!(!guest_member.nickname.chars().any(|c| c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')));
+        assert!(guest_member.nickname.chars().count() <= MAX_NICKNAME_CHARS);
+        assert!(!guest_member.game.chars().any(|c| c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')));
+        assert!(guest_member.game.chars().count() <= MAX_GAME_NAME_CHARS);
+        assert_eq!(guest.host_mac(), Some(host.mac()));
+        assert!(!guest.is_host());
+        drop(guest);
+        drop(host);
+        drop(server);
     }
 }

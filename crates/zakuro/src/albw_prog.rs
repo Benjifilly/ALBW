@@ -1176,7 +1176,11 @@ impl ProgSnapshot {
             return Err("snapshot crc mismatch");
         }
         let snap = if version == SNAPSHOT_VERSION_V1 {
-            let v1: ProgSnapshotV1 = postcard::from_bytes(payload).map_err(|_| "snapshot decode failed")?;
+            let (v1, tail): (ProgSnapshotV1, _) =
+                postcard::take_from_bytes(payload).map_err(|_| "snapshot decode failed")?;
+            if !tail.is_empty() {
+                return Err("snapshot trailing bytes");
+            }
             Self {
                 epoch: v1.epoch,
                 included_cursors: v1.included_cursors,
@@ -1194,7 +1198,12 @@ impl ProgSnapshot {
                 ravio_epochs: BTreeMap::new(),
             }
         } else {
-            postcard::from_bytes(payload).map_err(|_| "snapshot decode failed")?
+            let (v2, tail): (Self, _) =
+                postcard::take_from_bytes(payload).map_err(|_| "snapshot decode failed")?;
+            if !tail.is_empty() {
+                return Err("snapshot trailing bytes");
+            }
+            v2
         };
         if !snap.sane() {
             return Err("snapshot failed bounds check");
@@ -3938,5 +3947,31 @@ mod tests {
         }
         assert_eq!(emitted_hearts, HELD_QUEUE_CAP + 4);
         assert!(!p.has_pending_snapshot_ops());
+    }
+
+    #[test]
+    fn psn1_decode_rejects_trailing_bytes_corrupt_crc_and_bounds_violations() {
+        let mut snap = ProgSnapshot::default();
+        snap.max_health = HEART_MIN;
+        let valid = snap.encode().unwrap();
+        assert!(ProgSnapshot::decode_checked(&valid).is_ok());
+
+        let mut payload_with_tail = valid[SNAPSHOT_HEADER_SIZE..].to_vec();
+        payload_with_tail.push(0xAA);
+        let mut with_tail = Vec::with_capacity(SNAPSHOT_HEADER_SIZE + payload_with_tail.len());
+        with_tail.extend_from_slice(SNAPSHOT_MAGIC);
+        with_tail.extend_from_slice(&SNAPSHOT_VERSION.to_le_bytes());
+        with_tail.extend_from_slice(&(payload_with_tail.len() as u32).to_le_bytes());
+        with_tail.extend_from_slice(&crc32(&payload_with_tail).to_le_bytes());
+        with_tail.extend_from_slice(&payload_with_tail);
+        assert_eq!(ProgSnapshot::decode_checked(&with_tail).unwrap_err(), "snapshot trailing bytes");
+
+        let mut bad_crc = valid.clone();
+        bad_crc[12] ^= 0xFF;
+        assert_eq!(ProgSnapshot::decode_checked(&bad_crc).unwrap_err(), "snapshot crc mismatch");
+
+        let mut bad_magic = valid.clone();
+        bad_magic[0] = b'X';
+        assert_eq!(ProgSnapshot::decode_checked(&bad_magic).unwrap_err(), "invalid snapshot magic");
     }
 }

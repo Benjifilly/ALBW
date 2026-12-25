@@ -27,6 +27,7 @@ try {
     }
     if ($other) { throw 'Another player is still using this installation' }
     Add-Type -AssemblyName System.IO.Compression
+    if ([IO.File]::GetAttributes($archive) -band [IO.FileAttributes]::ReparsePoint) { throw 'Unexpected link' }
     $stream = [IO.File]::Open($archive, 'Open', 'Read', 'Read')
     $hasher = [Security.Cryptography.SHA256]::Create()
     try { $actual = [BitConverter]::ToString($hasher.ComputeHash($stream)).Replace('-', '') }
@@ -39,10 +40,13 @@ try {
         'overrides/albw_hooks.c', 'overrides/albw_item.c', 'overrides/albw_life.c',
         'overrides/albw_prog.c', 'overrides/albw_wall.c', 'overrides/albw_world.c', 'ALBW.exe')
     $suffix = [guid]::NewGuid().ToString('N')
+    $buffer = New-Object byte[] 65536
     foreach ($name in $files) {
-        $entry = $zip.GetEntry($name)
+        $matches = @($zip.Entries | Where-Object { $_.FullName -ceq $name })
+        if ($matches.Count -ne 1) { throw "Invalid entry $name" }
+        $entry = $matches[0]
         $max = if ($name -eq 'ALBW.exe') { 300MB } else { 16MB }
-        if (!$entry -or $entry.Length -lt 1 -or $entry.Length -gt $max) { throw "Invalid entry $name" }
+        if ($entry.Length -lt 1 -or $entry.Length -gt $max) { throw "Invalid entry $name" }
         $dest = Join-Path $root $name
         $dir = [IO.Path]::GetDirectoryName($dest)
         if (([IO.File]::GetAttributes($dir) -band [IO.FileAttributes]::ReparsePoint) -or
@@ -52,7 +56,15 @@ try {
         $inputStream = $entry.Open()
         try {
             $outputStream = [IO.File]::Open($item.New, 'CreateNew', 'Write', 'None')
-            try { $inputStream.CopyTo($outputStream) } finally { $outputStream.Dispose() }
+            try {
+                [int64]$written = 0
+                while (($read = $inputStream.Read($buffer, 0, $buffer.Length)) -gt 0) {
+                    $written += $read
+                    if ($written -gt $max) { throw "Entry exceeds limit $name" }
+                    $outputStream.Write($buffer, 0, $read)
+                }
+                if ($written -ne $entry.Length) { throw "Entry size mismatch $name" }
+            } finally { $outputStream.Dispose() }
         } finally { $inputStream.Dispose() }
     }
     foreach ($item in $staged) {

@@ -16,6 +16,46 @@ TEST_ASSET = "ALBW-Internet-test-Windows-x64.zip"
 WORKER = "ALBW-Online.exe"
 SDK = "EOSSDK-Win64-Shipping.dll"
 OVERRIDES = "coop enemy hooks item life prog wall world".split()
+PUBLIC_DOCS = ("ALBW.exe", "ALBW.portable", "THIRD-PARTY.txt", "README.txt", "LICENSE", "NOTICE.md", "Cinzel-OFL.txt")
+PRIVATE_ONLY_NAMES = {"online", "internet.txt", WORKER.lower(), SDK.lower(), "eos-dev.dat", "eos-player.dat"}
+
+
+def expected_entries(online: bool) -> set[str]:
+    entries = set(PUBLIC_DOCS)
+    entries.add("overrides/albw_eur.h")
+    entries.update(f"overrides/albw_{item}.c" for item in OVERRIDES)
+    if online:
+        entries.update({f"online/{WORKER}", f"online/{SDK}", "INTERNET.txt"})
+    return entries
+
+
+def verify_archive_contents(zip_path: Path, *, online: bool) -> None:
+    expected = expected_entries(online)
+    with zipfile.ZipFile(zip_path) as check:
+        if check.testzip() is not None:
+            raise RuntimeError("ZIP verification failed")
+        names = check.namelist()
+        if len(names) != len(set(names)):
+            raise RuntimeError("Duplicate ZIP entries detected")
+        for name in names:
+            parts = name.split("/")
+            if "\\" in name or name.startswith("/") or ".." in parts:
+                raise RuntimeError(f"Unsafe ZIP entry path: {name}")
+            if not online:
+                lower = name.lower()
+                if parts[0].lower() in PRIVATE_ONLY_NAMES or any(tok in lower for tok in ("eossdk", "albw-online", "eos-dev", "eos-player")):
+                    raise RuntimeError(f"Private Internet artifact in public ZIP: {name}")
+        actual = set(names)
+        if actual != expected:
+            extra = sorted(actual - expected)
+            missing = sorted(expected - actual)
+            raise RuntimeError(f"Unexpected ZIP contents (extra={extra}, missing={missing})")
+        for text_entry in ("README.txt", "THIRD-PARTY.txt"):
+            raw = check.read(text_entry)
+            if b"\\Users\\" in raw or b"/Users/" in raw:
+                raise RuntimeError(f"Personal build path detected in {text_entry}")
+        if online and "eos-dev.dat".encode("utf-16le") in check.read(f"online/{WORKER}"):
+            raise RuntimeError("Developer probe detected in Internet archive")
 
 
 def notices() -> str:
@@ -53,6 +93,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--internet-test", type=Path, help="directory with the verified player worker and SDK")
     parser.add_argument("--output-dir", type=Path, default=ROOT / "dist")
+    parser.add_argument("--binary", type=Path, default=ROOT / "target/portable/release/zakuro.exe")
     args = parser.parse_args()
     online = args.internet_test
     if online:
@@ -68,7 +109,7 @@ def main() -> None:
     result.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=result.parent) as work:
         exe = Path(work) / "ALBW.exe"
-        subprocess.run(["strip", "--strip-debug", "-o", exe, ROOT / "target/portable/release/zakuro.exe"], check=True)
+        subprocess.run(["strip", "--strip-debug", "-o", exe, args.binary], check=True)
         data = exe.read_bytes()
         if b"\\Users\\" in data or b"/Users/" in data:
             raise RuntimeError("Personal build paths detected. Build with path remapping.")
@@ -101,9 +142,7 @@ def main() -> None:
             package.write(ROOT / "crates/zakuro/assets/Cinzel-OFL.txt", "Cinzel-OFL.txt")
             for name in ["albw_eur.h"] + [f"albw_{item}.c" for item in OVERRIDES]:
                 package.write(ROOT / "overrides" / name, "overrides/" + name)
-        with zipfile.ZipFile(staged) as check:
-            if check.testzip() is not None:
-                raise RuntimeError("ZIP verification failed")
+        verify_archive_contents(staged, online=bool(online))
         staged.replace(result)
     checksum = hashlib.sha256(result.read_bytes()).hexdigest()
     result.with_suffix(".zip.sha256").write_text(f"{checksum}  {asset}\n", encoding="ascii")

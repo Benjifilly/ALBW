@@ -42,7 +42,11 @@ impl Release {
         if newest <= version(current).ok_or("Invalid installed version")? {
             return Ok(None);
         }
-        let asset = self.assets.iter().find(|a| a.name == FILE).ok_or("Missing Windows package")?;
+        let mut matches = self.assets.iter().filter(|a| a.name == FILE);
+        let asset = matches.next().ok_or("Missing Windows package")?;
+        if matches.next().is_some() {
+            return Err("Duplicate Windows package asset".into());
+        }
         let sha = asset.digest.as_deref().and_then(|d| d.strip_prefix("sha256:")).ok_or("Missing package digest")?;
         if sha.len() != 64 || !sha.bytes().all(|c| c.is_ascii_hexdigit()) || !(1..=LIMIT).contains(&asset.size)
             || asset.browser_download_url != format!("{DOWNLOAD}/{}/{FILE}", self.tag_name) {
@@ -71,7 +75,14 @@ fn curl(url: &str, seconds: &str, limit: u64) -> Command {
     cmd
 }
 
+fn is_symlink(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
+}
+
 fn verify(path: &Path, size: u64, expected: &str) -> Result<(), String> {
+    if is_symlink(path) {
+        return Err("Refusing symlinked update archive".into());
+    }
     let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
     let mut hash = Sha256::new();
     let len = std::io::copy(&mut file, &mut hash).map_err(|e| e.to_string())?;
@@ -95,18 +106,31 @@ fn check(root: PathBuf) -> Result<Option<Pending>, String> {
     let release: Release = serde_json::from_slice(&resp.stdout).map_err(|e| e.to_string())?;
     let Some((asset, sha)) = release.candidate(crate::theme::APP_VERSION)? else { return Ok(None) };
     let path = root.join(".albw-update.zip");
+    if is_symlink(&path) {
+        return Err("Refusing symlinked update archive".into());
+    }
     if verify(&path, asset.size, sha).is_err() {
         let partial = root.join(".albw-download.tmp");
+        if is_symlink(&partial) {
+            return Err("Refusing symlinked download file".into());
+        }
         let file = std::fs::File::create_new(&partial).or_else(|_| {
             std::fs::remove_file(&partial)?;
             std::fs::File::create_new(&partial)
         }).map_err(|e| e.to_string())?;
         let result = curl(&asset.browser_download_url, "300", asset.size).stdout(file).status();
         if !result.is_ok_and(|s| s.success()) {
+            let _ = std::fs::remove_file(&partial);
             return Err("Package download failed".into());
         }
-        verify(&partial, asset.size, sha)?;
-        std::fs::rename(partial, &path).map_err(|e| e.to_string())?;
+        if let Err(err) = verify(&partial, asset.size, sha) {
+            let _ = std::fs::remove_file(&partial);
+            return Err(err);
+        }
+        if let Err(err) = std::fs::rename(&partial, &path) {
+            let _ = std::fs::remove_file(&partial);
+            return Err(err.to_string());
+        }
     }
     Ok(Some(Pending { root, sha: sha.to_owned(), tag: release.tag_name }))
 }
@@ -226,5 +250,37 @@ mod tests {
         assert!(verify(&path, size, &correct).is_ok());
         assert!(verify(&path, size + 1, &correct).is_err());
         assert!(verify(&path, size, &"0".repeat(64)).is_err());
+    }
+
+    #[test]
+    fn reject_draft_duplicate_oversized_or_malformed_release_metadata() {
+        let mut r = sample();
+        r.draft = true;
+        assert!(r.candidate("0.2.0").unwrap().is_none());
+
+        let mut dup = sample();
+        dup.assets.push(Asset {
+            name: FILE.into(),
+            size: 5,
+            digest: Some(format!("sha256:{}", "b".repeat(64))),
+            browser_download_url: format!("{DOWNLOAD}/v0.10.0/{FILE}"),
+        });
+        assert!(dup.candidate("0.2.0").is_err());
+
+        let mut zero = sample();
+        zero.assets[0].size = 0;
+        assert!(zero.candidate("0.2.0").is_err());
+
+        let mut huge = sample();
+        huge.assets[0].size = LIMIT + 1;
+        assert!(huge.candidate("0.2.0").is_err());
+
+        let mut bad_hex = sample();
+        bad_hex.assets[0].digest = Some(format!("sha256:{}", "z".repeat(64)));
+        assert!(bad_hex.candidate("0.2.0").is_err());
+
+        let mut wrong_tag_url = sample();
+        wrong_tag_url.assets[0].browser_download_url = format!("{DOWNLOAD}/v0.9.9/{FILE}");
+        assert!(wrong_tag_url.candidate("0.2.0").is_err());
     }
 }

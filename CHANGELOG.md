@@ -1,5 +1,14 @@
 # Changelog
 
+## ALBW 0.3.1
+
+- Tighten portable update checks. Reject duplicate package assets, linked update archives, and duplicate or oversized installer entries. Clean up failed downloads.
+- Verify that the public Windows archive contains only approved files. Keep the optional Internet package separate.
+- Validate adventure metadata, save locations and incoming progression snapshots more strictly. Keep duplicate LAN player names within the 32-character limit.
+- Update serde_json to 1.0.157 and Cranelift to 0.135.12. See the [security policy](SECURITY.md) for private reporting.
+
+The LAN and co-op protocols, game hooks and save formats are unchanged from v0.3.0.
+
 ## ALBW 0.3.0
 
 ### Shared adventures

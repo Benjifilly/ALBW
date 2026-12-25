@@ -499,7 +499,7 @@ int main(int argc, char **argv) {
     }
     printf("SDK %s\n", EOS_GetVersion());
     EOS_InitializeOptions init = {
-        .ApiVersion = EOS_INITIALIZE_API_LATEST, .ProductName = "ALBW", .ProductVersion = "0.3.0"
+        .ApiVersion = EOS_INITIALIZE_API_LATEST, .ProductName = "ALBW", .ProductVersion = "0.3.1"
     };
     if (!check("Initialize", EOS_Initialize(&init))) {
         SecureZeroMemory(&cfg, sizeof(cfg));

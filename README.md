@@ -20,6 +20,8 @@ ALBW is an experimental Windows co-op client for the **European Nintendo 3DS edi
 > [!IMPORTANT]
 > Bring your own **decrypted EUR copy**, title ID `00040000000EC400`. This repository contains the client and tools. It includes no game, keys, saves or recompiled game code. Back up your save before trying co-op.
 
+For security concerns, use the [private reporting form](https://github.com/Benjifilly/ALBW/security/advisories/new). See the [security policy](SECURITY.md) for what to include.
+
 ## Start on Windows
 
 [**Get the portable Windows release**](https://github.com/Benjifilly/ALBW/releases/latest/download/ALBW-Windows-x64.zip) and extract the entire ZIP into its own folder. Open **ALBW.exe**, then follow [First launch](#first-launch). The client checks for stable releases in the background and installs verified updates after you close all windows. See [updates and recovery](docs/RELEASES.md) for details and the opt-out.
@@ -51,7 +53,7 @@ Keep the `overrides/` directory beside the executable. After the first compilati
 
 ### Start a shared adventure
 
-**Update everyone to v0.3.0 before joining.** Earlier clients cannot join these rooms. The public Windows package supports solo play and LAN. The [Internet module](docs/ONLINE.md) is in private testing.
+**Use the same release on every PC.** Versions before v0.3.0 cannot join these rooms. The public Windows package supports solo play and LAN. The [Internet module](docs/ONLINE.md) is in private testing.
 
 1. **Host** — Open **Multiplayer → Adventure → Choose…**. Create a new adventure, resume one, or import a copy of a personal save. Pick **Host a room** and then **Open room**.
 2. **Guests** — Select **Join** on the same local network. If the room is missing, use **Join by address** with the host’s LAN address. Wait for the shared save to finish syncing.

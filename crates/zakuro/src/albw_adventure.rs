@@ -613,8 +613,21 @@ impl AdventureStore {
         }
         let bytes = fs::read(path).map_err(|e| e.to_string())?;
         let meta: AdventureMeta = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-        if meta.format_version != FORMAT_VERSION || meta.program_id != PROGRAM_ID || !validate_adventure_id(&meta.id) {
+        if meta.format_version != FORMAT_VERSION
+            || meta.program_id != PROGRAM_ID
+            || !validate_adventure_id(&meta.id)
+            || meta.revision < 1
+            || (meta.uncompressed_len as usize) > MAX_BUNDLE_UNCOMPRESSED
+            || meta.files.len() > ALLOWED_FILES.len()
+            || meta.origin_id.as_deref().is_some_and(|oid| !validate_adventure_id(oid))
+        {
             return Err("Invalid adventure metadata.".to_owned());
+        }
+        let mut seen = BTreeSet::new();
+        for f in &meta.files {
+            if !validate_save_filename(&f.name) || !seen.insert(f.name.as_str()) || f.len as usize > MAX_SINGLE_FILE {
+                return Err("Invalid adventure metadata file list.".to_owned());
+            }
         }
         Ok(meta)
     }
@@ -668,27 +681,41 @@ impl AdventureStore {
         out
     }
 
-    fn read_guest_copy_at(path: &Path) -> Option<GuestCopyInfo> {
+    fn is_under_sessions_dir(&self, path: &Path) -> bool {
+        let Ok(sessions_canon) = fs::canonicalize(self.sessions_dir()) else {
+            return false;
+        };
+        let Ok(target_canon) = fs::canonicalize(path) else {
+            return false;
+        };
+        target_canon != sessions_canon && target_canon.starts_with(&sessions_canon)
+    }
+
+    fn read_guest_copy(&self, path: &Path) -> Option<GuestCopyInfo> {
         if !path.is_file() || is_symlink(path) {
             return None;
         }
         let bytes = fs::read(path).ok()?;
         let info: GuestCopyInfo = serde_json::from_slice(&bytes).ok()?;
-        (validate_adventure_id(&info.adventure_id)
+        (validate_adventure_id(&info.session_id)
+            && validate_adventure_id(&info.adventure_id)
+            && info.revision >= 1
             && info.savedata_dir.is_dir()
-            && !is_symlink(&info.savedata_dir))
+            && !is_symlink(&info.savedata_dir)
+            && self.is_under_sessions_dir(&info.savedata_dir))
             .then_some(info)
     }
 
     pub fn last_valid_guest_copy(&self) -> Option<GuestCopyInfo> {
-        Self::read_guest_copy_at(&self.last_valid_path())
+        self.read_guest_copy(&self.last_valid_path())
     }
 
     pub fn last_valid_guest_copy_for(&self, adventure_id: &str) -> Option<GuestCopyInfo> {
         if !validate_adventure_id(adventure_id) {
             return None;
         }
-        let by_adv = Self::read_guest_copy_at(&self.latest_for_adventure_path(adventure_id))
+        let by_adv = self
+            .read_guest_copy(&self.latest_for_adventure_path(adventure_id))
             .filter(|i| i.adventure_id == adventure_id);
         let global = self
             .last_valid_guest_copy()
@@ -713,7 +740,8 @@ impl AdventureStore {
             let by_adv_dir = self.latest_by_adventure_dir();
             fs::create_dir_all(&by_adv_dir).map_err(|e| e.to_string())?;
             let by_adv_path = self.latest_for_adventure_path(&info.adventure_id);
-            let should_update = Self::read_guest_copy_at(&by_adv_path)
+            let should_update = self
+                .read_guest_copy(&by_adv_path)
                 .is_none_or(|existing| info.revision >= existing.revision);
             if should_update {
                 host_archive::write_file_atomic(&by_adv_path, &json).map_err(|e| e.to_string())?;
@@ -1281,7 +1309,7 @@ impl AdventureStore {
         }
         if let Ok(by_adv) = fs::read_dir(self.latest_by_adventure_dir()) {
             for entry in by_adv.flatten() {
-                if let Some(info) = Self::read_guest_copy_at(&entry.path()) {
+                if let Some(info) = self.read_guest_copy(&entry.path()) {
                     protected.insert(info.session_id);
                 }
             }
@@ -1535,6 +1563,19 @@ impl AdventureMsg {
                 client_has_adventure.as_ref().is_none_or(|(id, rev)| validate_adventure_id(id) && *rev >= 1)
             }
             Self::Manifest { adventure_id, name, revision, epoch, uncompressed_len, compressed_len, chunk_size, chunk_count, files, .. } => {
+                let mut seen = BTreeSet::new();
+                let mut total_files = 0usize;
+                let files_ok = files.len() <= ALLOWED_FILES.len()
+                    && files.iter().all(|f| {
+                        let ok = validate_save_filename(&f.name)
+                            && seen.insert(f.name.as_str())
+                            && f.len as usize <= MAX_SINGLE_FILE;
+                        if ok {
+                            total_files = total_files.saturating_add(f.len as usize);
+                        }
+                        ok
+                    })
+                    && total_files <= MAX_BUNDLE_UNCOMPRESSED;
                 validate_adventure_id(adventure_id)
                     && !name.is_empty()
                     && name.len() <= 144
@@ -1548,8 +1589,7 @@ impl AdventureMsg {
                     && *chunk_count >= 1
                     && *chunk_count <= MAX_CHUNKS
                     && (*compressed_len as usize).div_ceil(*chunk_size as usize) == *chunk_count as usize
-                    && files.len() <= ALLOWED_FILES.len()
-                    && files.iter().all(|f| validate_save_filename(&f.name) && f.len as usize <= MAX_SINGLE_FILE)
+                    && files_ok
             }
             Self::Request { adventure_id, revision, epoch, resume_from_idx, .. } => {
                 validate_adventure_id(adventure_id) && *revision >= 1 && *epoch >= 1 && *resume_from_idx <= MAX_CHUNKS
@@ -3635,6 +3675,77 @@ mod tests {
         let relocked = store.acquire_host_lock(&meta.id).expect("host lock released on drop");
         drop(relocked);
         store.delete(&meta.id).expect("unlocked adventure can be deleted");
+
+        let _ = fs::remove_dir_all(&user);
+    }
+
+    #[test]
+    fn tampered_guest_pointer_metadata_and_duplicate_manifest_entries_are_rejected() {
+        let user = temp_dir("policy_hardening");
+        seed_personal(&user);
+        let personal_dir = user.join("savedata").join(SAVE_DIR_NAME);
+        let store = AdventureStore::new(&user);
+        store.ensure_dirs().unwrap();
+
+        let escaped = GuestCopyInfo {
+            session_id: "sess-valid".into(),
+            adventure_id: "adv-valid".into(),
+            name: "Escaped".into(),
+            revision: 1,
+            sha256: [0; 32],
+            savedata_dir: personal_dir.clone(),
+            updated_unix: 1,
+        };
+        store.save_last_valid_guest_copy(&escaped).unwrap();
+        assert!(store.last_valid_guest_copy().is_none(), "pointer outside sessions/ must be rejected");
+        assert!(store.last_valid_guest_copy_for("adv-valid").is_none());
+
+        let bad_sess_dir = store.session_savedata_dir("sess-valid");
+        fs::create_dir_all(&bad_sess_dir).unwrap();
+        let bad_session_id = GuestCopyInfo {
+            session_id: "../escape".into(),
+            adventure_id: "adv-valid".into(),
+            name: "BadSess".into(),
+            revision: 1,
+            sha256: [0; 32],
+            savedata_dir: bad_sess_dir,
+            updated_unix: 1,
+        };
+        fs::write(store.last_valid_path(), serde_json::to_vec(&bad_session_id).unwrap()).unwrap();
+        assert!(store.last_valid_guest_copy().is_none(), "invalid session_id must be rejected");
+
+        let meta = store.create_empty("Policy Check").unwrap();
+        let mut bad_meta = meta.clone();
+        bad_meta.files = vec![
+            FileMeta { name: "Save_0.bin".into(), len: 10, sha256: [0; 32] },
+            FileMeta { name: "Save_0.bin".into(), len: 10, sha256: [0; 32] },
+        ];
+        fs::write(store.meta_path(&meta.id), serde_json::to_vec(&bad_meta).unwrap()).unwrap();
+        assert!(store.load_meta(&meta.id).is_err(), "duplicate file metadata must be rejected");
+
+        let mut zero_rev = meta.clone();
+        zero_rev.revision = 0;
+        fs::write(store.meta_path(&meta.id), serde_json::to_vec(&zero_rev).unwrap()).unwrap();
+        assert!(store.load_meta(&meta.id).is_err(), "revision 0 metadata must be rejected");
+
+        let dup_manifest = AdventureMsg::Manifest {
+            target_mac: Some(GUEST_A),
+            adventure_id: meta.id.clone(),
+            name: "Dup".into(),
+            revision: 1,
+            epoch: 1,
+            uncompressed_len: 1024,
+            compressed_len: 512,
+            sha256: [1; 32],
+            chunk_size: CHUNK_SIZE_LAN as u16,
+            chunk_count: 1,
+            files: vec![
+                FileMeta { name: "Save_0.bin".into(), len: 100, sha256: [2; 32] },
+                FileMeta { name: "Save_0.bin".into(), len: 100, sha256: [2; 32] },
+            ],
+        };
+        assert!(!dup_manifest.sane());
+        assert!(dup_manifest.encode_adv1().is_none());
 
         let _ = fs::remove_dir_all(&user);
     }

@@ -41,7 +41,7 @@ Depuis la [version 0.2.5](../CHANGELOG.md), le client suit la langue du système
 
 ## Jouer à plusieurs
 
-**Passez tous à la v0.3.0 avant de rejoindre le salon.** Les versions antérieures sont incompatibles. Le ZIP public permet de jouer en solo et en réseau local. Le [module Internet](ONLINE.md) reste en test privé.
+**Utilisez la même version sur tous les PC.** Les versions antérieures à la v0.3.0 sont incompatibles. Le ZIP public permet de jouer en solo et en réseau local. Le [module Internet](ONLINE.md) reste en test privé.
 
 1. L’hôte ouvre **Multijoueur → Aventure → Choisir…**. Il peut créer une aventure, reprendre celle du groupe ou importer une copie de sa sauvegarde personnelle. Il choisit ensuite **Créer un salon → Ouvrir le salon**.
 2. Les invités du même réseau choisissent **Rejoindre**. Si le salon reste invisible, l’hôte copie l’adresse **Réseau local** et les invités la collent dans **Rejoindre par adresse**. Attendez la fin de la synchronisation, puis ouvrez le même emplacement.
@@ -70,5 +70,7 @@ Ferme les fenêtres du jeu et copie les dossiers `user/`, `players/` et `states/
 Une mise à jour de l’interface seule ne demande aucune compilation. Conserve le cache local dans `%LOCALAPPDATA%\3dsrecomp`. Un changement de compilateur, de code du jeu ou une suppression du cache peut imposer une compilation complète. En cas d’échec ou si tu as plusieurs copies du jeu, sélectionne la bonne copie dans **Bibliothèque → Recompiler à nouveau**.
 
 Si tu compiles depuis les sources, les mises à jour restent manuelles. Avec Git, exécute `git pull --ff-only` puis `.\run-albw.cmd`. Avec un ZIP, extrais la nouvelle version dans un autre dossier. Si les fichiers de `overrides/` ont changé, utilise **Bibliothèque → Recompiler à nouveau**. Assure-toi que chaque joueur a effectué la même mise à jour.
+
+Pour un problème de sécurité, utilise le [formulaire privé](https://github.com/Benjifilly/ALBW/security/advisories/new) et lis les [consignes de confidentialité](../SECURITY.md).
 
 Pour [signaler un problème](https://github.com/Benjifilly/ALBW/issues/new/choose), précise la version, la zone, le nombre de joueurs et les étapes pour reproduire le problème. Retire les chemins personnels et les adresses réseau des extraits de journal.
